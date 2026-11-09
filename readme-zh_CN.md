@@ -49,7 +49,7 @@ ssld 将 TLS 证书的完整生命周期 —— ACME 注册、DNS-01 验证、�
 
 ![事件流](docs/screenshots/events.jpg)
 
-**凭据** —— 表单按各服务商声明的字段自动生成，不用手写 JSON；kind 与 provider 联动，SSH 主机同时支持私钥与用户名密码；「保存并测试」一键落库并跑连通性探测：
+**凭据** —— 表单按各服务商声明的字段自动生成，不用手写 JSON；kind 与 provider 联动，SSH 主机同时支持私钥与用户名密码；「保存并测试」一键落库并跑连通性探测。DNS 类凭据的探测会先验证认证是否通过、列出该凭据能看到哪些 zone；填了可选的**测试域名**后，还会真的写一条 TXT、读回校验再删掉。Cloudflare 会在表单里先问清是「API token」还是「Global API key + 账号邮箱」——token 若和邮箱一起发送，Cloudflare 会当成 Global Key 直接拒绝：
 
 ![凭据](docs/screenshots/credential-form.jpg)
 

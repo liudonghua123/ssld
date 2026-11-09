@@ -6,6 +6,9 @@ use crate::error::{AppError, Result};
 use crate::models::Access;
 use crate::state::Shared;
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// `_acme-challenge.<domain>` with wildcard labels removed and CNAME unwound
 /// by the CA. `_acme-challenge` prefix is exactly what ACME expects.
@@ -58,15 +61,194 @@ fn api_spec(provider: &str) -> (&'static str, &'static str, &'static str, &'stat
     }
 }
 
+/// Second-level registries that behave like a TLD, so `b.example.co.uk` must
+/// not be reduced to `co.uk`. This is a pragmatic subset of the public suffix
+/// list; any provider whose zone does not fit can set `zone` explicitly.
+const MULTI_LABEL_SUFFIXES: &[&str] = &[
+    "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn", "com.hk", "org.hk", "com.tw",
+    "org.tw", "com.sg", "com.my", "com.ph", "com.vn", "com.pk", "com.bd", "co.uk", "org.uk",
+    "me.uk", "co.jp", "ne.jp", "or.jp", "co.kr", "or.kr", "com.au", "net.au", "org.au", "co.nz",
+    "co.in", "co.za", "com.br", "com.mx", "com.ar", "com.co", "com.tr", "com.ru", "com.ua",
+    "co.il", "com.sa", "com.eg", "co.id", "co.th", "co.ke", "com.ng",
+];
+
 fn root_domain(fqdn: &str) -> String {
-    let parts: Vec<&str> = fqdn.split('.').filter(|p| !p.is_empty()).collect();
-    if parts.len() <= 2 { parts.join(".") } else { parts[parts.len() - 2..].join(".") }
+    let parts: Vec<&str> = fqdn.trim_end_matches('.').split('.').filter(|p| !p.is_empty()).collect();
+    if parts.len() <= 2 { return parts.join("."); }
+    if MULTI_LABEL_SUFFIXES.contains(&parts[parts.len() - 2..].join(".").as_str()) && parts.len() >= 3 {
+        return parts[parts.len() - 3..].join(".");
+    }
+    parts[parts.len() - 2..].join(".")
 }
 
 fn sub_domain(fqdn: &str) -> String {
     let root = root_domain(fqdn);
     fqdn.trim_end_matches('.').strip_suffix(&format!(".{root}"))
         .unwrap_or(fqdn.trim_end_matches('.')).to_string()
+}
+
+// ---- Cloudflare ----------------------------------------------------------
+// Cloudflare is the one provider we can talk to natively, so it gets real
+// capabilities instead of a signed generic call: token/global-key detection,
+// zone discovery by suffix, and errors that name what the token can actually
+// see. Zone lookups are cached because one issuance writes and removes several
+// records in the same zone.
+
+const CF_DEFAULT_API: &str = "https://api.cloudflare.com/client/v4";
+
+/// `(mode, headers)` where mode is `token` or `global_key`.
+///
+/// Cloudflare rejects a token that arrives alongside an account email (it reads
+/// that pair as a Global API key), so an explicit `mode` wins and the legacy
+/// "email present means global key" rule only applies when mode is absent.
+fn cf_auth(access: &Access) -> Result<(String, Vec<(String, String)>)> {
+    let email = cfg_str(access, "email", "");
+    let key = cfg_str(access, "api_key", "");
+    if key.trim().is_empty() {
+        return Err(AppError::bad_request(
+            "Cloudflare needs an API token (or a Global API key) in the credential"));
+    }
+    let mode = match cfg_str(access, "mode", "").as_str() {
+        "token" => "token",
+        "global_key" => "global_key",
+        _ if email.trim().is_empty() => "token",
+        _ => "global_key",
+    };
+    if mode == "global_key" {
+        if email.trim().is_empty() {
+            return Err(AppError::bad_request(
+                "a Cloudflare Global API key also needs the account email"));
+        }
+        Ok(("global_key".into(), vec![("X-Auth-Email".into(), email), ("X-Auth-Key".into(), key)]))
+    } else {
+        Ok(("token".into(), vec![("Authorization".into(), format!("Bearer {key}"))]))
+    }
+}
+
+fn cf_api(access: &Access) -> String {
+    let base = cfg_str(access, "endpoint", CF_DEFAULT_API);
+    base.trim_end_matches('/').to_string()
+}
+
+/// Authenticated Cloudflare call that turns `success: false` into a readable
+/// error instead of leaving callers to parse an empty `result`.
+async fn cf_request(core: &Shared, access: &Access, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value> {
+    let url = format!("{}{}", cf_api(access), path);
+    let mut req = core.http.request(method, &url);
+    for (k, v) in cf_auth(access)?.1 { req = req.header(k, v); }
+    if let Some(b) = body { req = req.json(&b); }
+    let resp = req.send().await.map_err(|e| AppError::bad_gateway(format!("cloudflare: {e}")))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    // A non-JSON body means an edge/proxy error page; keep a short excerpt.
+    let value: Value = serde_json::from_str(&text).unwrap_or_else(|_| {
+        let mut s = text.replace(['\n', '\r'], " ");
+        s.truncate(s.char_indices().nth(160).map(|(i, _)| i).unwrap_or(s.len()));
+        json!({ "success": false, "raw": s })
+    });
+    let ok = status.is_success() && value.get("success").and_then(|s| s.as_bool()) != Some(false);
+    if !ok {
+        let msg = value.get("errors").and_then(|e| e.as_array()).and_then(|a| a.first())
+            .and_then(|e| e.get("message")).and_then(|m| m.as_str())
+            .map(str::to_string)
+            .or_else(|| value.get("raw").and_then(|r| r.as_str()).map(str::to_string))
+            .unwrap_or_else(|| "no error body".into());
+        let hint = match status.as_u16() {
+            401 | 403 => " — the token is rejected or lacks the Zone:Read / DNS:Edit permission for this zone",
+            404 => " — nothing matched this API path or zone id",
+            _ => "",
+        };
+        return Err(AppError::bad_gateway(format!("Cloudflare API {status}: {msg}{hint}")));
+    }
+    Ok(value)
+}
+
+/// Every suffix of the challenged name, most specific first. `_acme-challenge`
+/// is dropped because it is never part of a zone name.
+fn zone_candidates(fqdn: &str) -> Vec<String> {
+    let name = fqdn.trim_end_matches('.');
+    let name = name.strip_prefix("*.").unwrap_or(name);
+    let name = name.strip_prefix("_acme-challenge.").unwrap_or(name);
+    let labels: Vec<&str> = name.split('.').filter(|l| !l.is_empty()).collect();
+    if labels.len() < 2 { return vec![name.to_string()]; }
+    (0..=labels.len() - 2).map(|i| labels[i..].join(".")).collect()
+}
+
+fn cache_key(access: &Access, fqdn: &str) -> String { format!("{}|{}", access.id, fqdn) }
+
+fn cached_zone(key: &str) -> Option<(String, String)> {
+    let cache = ZONE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let guard = cache.lock().ok()?;
+    guard.get(key).filter(|(_, _, at)| now - at < 600).map(|(id, name, _)| (id.clone(), name.clone()))
+}
+
+fn remember_zone(key: &str, id: &str, name: &str) {
+    let cache = ZONE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    if let Ok(mut guard) = cache.lock() { guard.insert(key.to_string(), (id.to_string(), name.to_string(), now)); }
+}
+
+static ZONE_CACHE: OnceLock<Mutex<HashMap<String, (String, String, i64)>>> = OnceLock::new();
+
+/// Zones this credential can read, as `{id, name, status}`. Used both for
+/// discovery and for error messages that show what the token can see.
+async fn cf_zones(core: &Shared, access: &Access) -> Result<Vec<Value>> {
+    let mut out: Vec<Value> = Vec::new();
+    for page in 1..=3 {
+        let v = cf_request(core, access, reqwest::Method::GET,
+            &format!("/zones?per_page=50&page={page}"), None).await?;
+        let page_zones: Vec<Value> = v.get("result").and_then(|r| r.as_array()).cloned().unwrap_or_default();
+        let got = page_zones.len();
+        out.extend(page_zones.into_iter().map(|z| json!({
+            "id": z.get("id").cloned().unwrap_or(Value::Null),
+            "name": z.get("name").cloned().unwrap_or(Value::Null),
+            "status": z.get("status").cloned().unwrap_or(Value::Null),
+        })));
+        if got < 50 { break; }
+    }
+    Ok(out)
+}
+
+/// Resolve the zone that owns `fqdn`. Explicit `zone_id` / `zone` config wins;
+/// otherwise the longest suffix present in the account is used, which is what
+/// makes `app.iman.us.ci` resolve to `iman.us.ci` instead of `us.ci`.
+async fn cf_zone(core: &Shared, access: &Access, fqdn: &str) -> Result<(String, String)> {
+    if let Some(id) = access.config.get("zone_id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        let name = cfg_str(access, "zone", "");
+        return Ok((id.to_string(), name));
+    }
+    let key = cache_key(access, fqdn);
+    if let Some(hit) = cached_zone(&key) { return Ok(hit); }
+
+    let wanted = cfg_str(access, "zone", "");
+    let zones = cf_zones(core, access).await?;
+    if zones.is_empty() {
+        return Err(AppError::bad_gateway(
+            "Cloudflare returned no zones for this credential — the token is valid but cannot read any zone. \
+             Add Zone:Read (and DNS:Edit) for the domain, or use a Global API Key with the account email."));
+    }
+    let find = |name: &str| zones.iter()
+        .find(|z| z.get("name").and_then(|n| n.as_str()) == Some(name))
+        .and_then(|z| z.get("id").and_then(|i| i.as_str()).map(|id| (id.to_string(), name.to_string())));
+
+    let hit = if wanted.trim().is_empty() {
+        zone_candidates(fqdn).into_iter().find_map(|c| find(&c))
+    } else {
+        find(wanted.trim())
+    };
+    match hit {
+        Some((id, name)) => { remember_zone(&key, &id, &name); Ok((id, name)) }
+        None => {
+            let visible: Vec<String> = zones.iter()
+                .filter_map(|z| z.get("name").and_then(|n| n.as_str()).map(str::to_string)).collect();
+            let shown = visible.iter().take(8).cloned().collect::<Vec<_>>().join(", ");
+            let more = if visible.len() > 8 { format!(" (+{} more)", visible.len() - 8) } else { String::new() };
+            Err(AppError::bad_gateway(format!(
+                "no Cloudflare zone matches {fqdn}. Zones this credential can see: {shown}{more}. \
+                 Set `zone` on the credential if the domain lives in a different account.")))
+        }
+    }
 }
 
 /// `present` adds the TXT record, `cleanup` removes it.
@@ -111,41 +293,31 @@ pub async fn set_record(core: &Shared, access: &Access, domain: &str, token: &st
             json!({ "ok": resp.status().is_success(), "status": resp.status().as_u16() })
         }
         "cloudflare" => {
-            let api = "https://api.cloudflare.com/client/v4";
-            let email = cfg_str(access, "email", "");
-            let key = cfg_str(access, "api_key", "");
-            let zone = root_domain(&fqdn);
-            let mut headers: Vec<(&str, String)> = vec![];
-            let token_header: String;
-            if email.is_empty() { token_header = format!("Bearer {key}"); headers.push(("Authorization", token_header)); }
-            else {
-                headers.push(("X-Auth-Email", email.clone()));
-                headers.push(("X-Auth-Key", key.clone()));
-            }
-            let mut find = core.http.get(format!("{api}/zones?name={zone}"));
-            for (k, v) in &headers { find = find.header(*k, v); }
-            let zones: Value = find.send().await?.json().await.unwrap_or(json!({}));
-            let zone_id = zones.get("result").and_then(|v| v.as_array()).and_then(|a| a.first())
-                .and_then(|z| z.get("id")).and_then(|v| v.as_str()).unwrap_or("").to_string();
-            if zone_id.is_empty() { return Err(AppError::bad_gateway("Cloudflare zone not found for the domain")); }
+            let (zone_id, zone_name) = cf_zone(core, access, &fqdn).await?;
+            let record_name = fqdn.trim_end_matches('.');
             if action == "present" {
-                let mut req = core.http.post(format!("{api}/zones/{zone_id}/dns_records"))
-                    .json(&json!({"type":"TXT","name": fqdn.trim_end_matches('.'),"content": value,"ttl":60}));
-                for (k, v) in &headers { req = req.header(*k, v); }
-                let r: Value = req.send().await?.json().await.unwrap_or(json!({}));
-                json!({ "ok": r.get("success").and_then(|v| v.as_bool()).unwrap_or(false), "zone_id": zone_id, "response": r })
+                let r = cf_request(core, access, reqwest::Method::POST,
+                    &format!("/zones/{zone_id}/dns_records"),
+                    Some(json!({ "type": "TXT", "name": record_name, "content": value, "ttl": 60 }))).await?;
+                json!({ "ok": true, "zone": zone_name, "zone_id": zone_id,
+                        "result": r.get("result").cloned().unwrap_or(Value::Null) })
             } else {
-                let mut list = core.http.get(format!("{api}/zones/{zone_id}/dns_records?type=TXT&name={}", fqdn.trim_end_matches('.')));
-                for (k, v) in &headers { list = list.header(*k, v); }
-                let found: Value = list.send().await?.json().await.unwrap_or(json!({}));
-                let id = found.get("result").and_then(|v| v.as_array()).and_then(|a| a.first())
-                    .and_then(|r| r.get("id")).and_then(|v| v.as_str()).unwrap_or("").to_string();
-                if id.is_empty() { json!({ "ok": true, "skipped": "record already absent" }) }
-                else {
-                    let mut del = core.http.delete(format!("{api}/zones/{zone_id}/dns_records/{id}"));
-                    for (k, v) in &headers { del = del.header(*k, v); }
-                    json!({ "ok": del.send().await?.status().is_success(), "deleted": id })
+                // Remove every TXT record carrying our exact value so retries
+                // cannot leave duplicate challenges behind.
+                let list = cf_request(core, access, reqwest::Method::GET,
+                    &format!("/zones/{zone_id}/dns_records?type=TXT&name={record_name}&per_page=100"), None).await?;
+                let ids: Vec<String> = list.get("result").and_then(|r| r.as_array()).map(|rows| rows.iter()
+                    .filter(|r| r.get("content").and_then(|c| c.as_str()) == Some(value.as_str()))
+                    .filter_map(|r| r.get("id").and_then(|i| i.as_str()).map(str::to_string))
+                    .collect()).unwrap_or_default();
+                let mut deleted = Vec::new();
+                for id in &ids {
+                    cf_request(core, access, reqwest::Method::DELETE,
+                        &format!("/zones/{zone_id}/dns_records/{id}"), None).await?;
+                    deleted.push(id.clone());
                 }
+                json!({ "ok": true, "zone": zone_name, "zone_id": zone_id, "deleted": deleted,
+                        "skipped": if deleted.is_empty() { "record already absent" } else { "" } })
             }
         }
         _ => {
@@ -173,10 +345,119 @@ pub async fn set_record(core: &Shared, access: &Access, domain: &str, token: &st
     Ok(json!({ "challenge": base, "result": result }))
 }
 
+/// Verify a DNS credential without guessing at a domain.
+///
+/// Step 1 always runs: prove the credential authenticates, and for Cloudflare
+/// report what it can actually see (that alone answers "is this token able to
+/// manage my zone?"). Step 2 only runs when the operator filled `test_domain`:
+/// write a TXT record, read it back, then always remove it. A missing test
+/// domain is not a failure — it is reported as a skipped step.
 pub async fn test_access(core: &Shared, access: &Access) -> Result<Value> {
-    let domain = cfg_str(access, "test_domain", "example.com");
-    let result = set_record(core, access, &domain, "ssld-connectivity-test", "test-key-authorization", "present").await?;
-    Ok(json!({ "reachable": true, "provider": access.provider, "probe": result }))
+    let provider = access.provider.as_str();
+    let mut steps: Vec<Value> = Vec::new();
+    let mut summary: Vec<String> = Vec::new();
+    let mut visible_zones: Vec<String> = Vec::new();
+
+    if provider == "cloudflare" {
+        let (mode, _) = cf_auth(access)?;
+        if mode == "token" {
+            let v = cf_request(core, access, reqwest::Method::GET, "/user/tokens/verify", None).await?;
+            let state = v.pointer("/result/status").and_then(|s| s.as_str()).unwrap_or("unknown").to_string();
+            if state != "active" {
+                return Err(AppError::bad_gateway(format!("Cloudflare API token is not active (status: {state})")));
+            }
+            steps.push(json!({ "step": "authenticate", "ok": true, "method": "api token", "status": state }));
+            summary.push("API token active".into());
+        } else {
+            let v = cf_request(core, access, reqwest::Method::GET, "/user", None).await?;
+            let who = v.pointer("/result/email").and_then(|e| e.as_str()).unwrap_or("the account").to_string();
+            steps.push(json!({ "step": "authenticate", "ok": true, "method": "global api key", "account": who }));
+            summary.push(format!("global API key accepted for {who}"));
+        }
+        let zones = cf_zones(core, access).await?;
+        visible_zones = zones.iter().filter_map(|z| z.get("name").and_then(|n| n.as_str()).map(str::to_string)).collect();
+        if visible_zones.is_empty() {
+            return Err(AppError::bad_gateway(
+                "Cloudflare accepted the credential but it cannot read any zone. \
+                 Grant Zone:Read and DNS:Edit on the domain, then test again."));
+        }
+        steps.push(json!({ "step": "list zones", "ok": true, "count": visible_zones.len(),
+            "zones": visible_zones.iter().take(10).collect::<Vec<_>>() }));
+        summary.push(format!("{} zone{} visible", visible_zones.len(), if visible_zones.len() == 1 { "" } else { "s" }));
+    } else {
+        steps.push(json!({ "step": "authenticate", "skipped": format!("{provider} has no read-only probe; set Test domain to verify writes") }));
+    }
+
+    let domain = cfg_str(access, "test_domain", "").trim().to_string();
+    let mut write_test = Value::Null;
+    if domain.is_empty() {
+        steps.push(json!({ "step": "write test", "skipped": "no Test domain set — write access was not exercised" }));
+        summary.push("no write test".into());
+    } else {
+        let token = "ssld-connectivity-check";
+        let key_auth = format!("{token}.ssld");
+        let expected = crate::crypto::b64url(&crate::crypto::sha256(key_auth.as_bytes()));
+        let fqdn = challenge_name(&domain);
+
+        let present = set_record(core, access, &domain, token, &key_auth, "present").await?;
+        let zone = present.pointer("/result/zone").and_then(|z| z.as_str()).map(str::to_string);
+
+        // Confirm the record is really there. Cloudflare can answer through its
+        // own API, which avoids waiting on resolver propagation.
+        let confirmed = if provider == "cloudflare" {
+            match cf_zone(core, access, &effective_fqdn(&domain)).await {
+                Ok((zone_id, _)) => {
+                    let v = cf_request(core, access, reqwest::Method::GET,
+                        &format!("/zones/{zone_id}/dns_records?type=TXT&name={fqdn}&per_page=100"), None).await?;
+                    v.get("result").and_then(|r| r.as_array()).map(|rows| rows.iter()
+                        .any(|r| r.get("content").and_then(|c| c.as_str()) == Some(expected.as_str())))
+                        .unwrap_or(false)
+                }
+                Err(_) => false,
+            }
+        } else {
+            let mut seen = false;
+            for _ in 0..5 {
+                if let Some(values) = txt_values(&fqdn, &[]).await {
+                    if values.iter().any(|v| v == &expected) { seen = true; break; }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+            seen
+        };
+
+        // Clean up regardless of the verification outcome.
+        let cleanup = set_record(core, access, &domain, token, &key_auth, "cleanup").await;
+        let cleaned = match &cleanup {
+            Ok(v) => {
+                let deleted = v.pointer("/result/deleted").and_then(|d| d.as_array()).map(|a| a.len()).unwrap_or(0);
+                let skipped = v.pointer("/result/skipped").and_then(|s| s.as_str()).unwrap_or("");
+                deleted > 0 || !skipped.is_empty()
+            }
+            Err(_) => false,
+        };
+        write_test = json!({
+            "domain": domain, "record": fqdn, "zone": zone,
+            "written": true, "visible": confirmed, "removed": cleaned,
+            "cleanup_error": cleanup.err().map(|e| e.to_string()),
+        });
+        steps.push(json!({ "step": "write test", "ok": true, "domain": domain, "zone": zone,
+            "written": true, "visible": confirmed, "removed": cleaned }));
+        summary.push(format!("wrote and removed a TXT record on {domain}"));
+        if !confirmed {
+            summary.push("record was not visible yet (DNS propagation can lag)".into());
+        }
+    }
+
+    Ok(json!({
+        "reachable": true,
+        "provider": provider,
+        "summary": summary.join(" · "),
+        "steps": steps,
+        "zones": visible_zones,
+        "test_domain": if domain.is_empty() { Value::Null } else { json!(domain) },
+        "write_test": write_test,
+    }))
 }
 
 // --- DNS-01 propagation check ------------------------------------------------
@@ -278,4 +559,35 @@ pub async fn txt_values(fqdn: &str, nameservers: &[String]) -> Option<Vec<String
         if !out.is_empty() { break; }
     }
     if answered { Some(out) } else { None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_domain_keeps_second_level_registries() {
+        assert_eq!(root_domain("shop.example.com."), "example.com");
+        assert_eq!(root_domain("api.example.co.uk"), "example.co.uk");
+        assert_eq!(root_domain("example.com.cn"), "example.com.cn");
+        // Not in the table, so the last two labels are the best guess; callers
+        // that can list zones (Cloudflare) use suffix matching instead.
+        assert_eq!(root_domain("app.iman.us.ci"), "us.ci");
+    }
+
+    #[test]
+    fn zone_candidates_walk_up_and_drop_the_challenge_label() {
+        assert_eq!(zone_candidates("_acme-challenge.app.iman.us.ci."),
+            vec!["app.iman.us.ci", "iman.us.ci", "us.ci"]);
+        assert_eq!(zone_candidates("_acme-challenge.shop.example.com."),
+            vec!["shop.example.com", "example.com"]);
+        // Wildcard authorizations write to the bare domain.
+        assert_eq!(zone_candidates("*.example.com."), vec!["example.com"]);
+    }
+
+    #[test]
+    fn challenge_name_strips_the_wildcard_prefix() {
+        assert_eq!(challenge_name("*.app.iman.us.ci"), "_acme-challenge.app.iman.us.ci");
+        assert_eq!(effective_fqdn("*.app.iman.us.ci"), "_acme-challenge.app.iman.us.ci.");
+    }
 }

@@ -49,7 +49,7 @@ The overview dashboard — certificate fleet KPIs, expiry runway, fleet health s
 
 ![Event stream](docs/screenshots/events.jpg)
 
-**Credentials** — the form is generated from each provider's own field list, so nothing has to be typed as JSON. Kind and provider are linked, SSH hosts accept a private key or a username and password, and **Save and test** stores the credential and runs the connectivity probe in one click:
+**Credentials** — the form is generated from each provider's own field list, so nothing has to be typed as JSON. Kind and provider are linked, SSH hosts accept a private key or a username and password, and **Save and test** stores the credential and runs the connectivity probe in one click. For DNS providers the probe proves the credential authenticates and shows which zones it can see; fill the optional **Test domain** and it additionally writes one TXT record, reads it back and deletes it. Cloudflare asks up front whether you are using an API token or a Global API key with the account email, because sending a token together with an email makes Cloudflare reject it:
 
 ![Credentials](docs/screenshots/credential-form.jpg)
 

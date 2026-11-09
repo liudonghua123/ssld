@@ -166,8 +166,12 @@ pub async fn apply_certificate(core: &Shared, req: ApplyRequest) -> Result<Apply
     }
     let dns_access: Access = db.accesses.iter().find(|a| a.id == req.dns_access_id && a.kind == "dns")
         .cloned().ok_or_else(|| AppError::not_found("DNS credential not found"))?;
+    // Reuse a stored account only when it was registered against the directory
+    // we are about to call: a kid issued by another CA is rejected on every
+    // request, which surfaces later as an unreadable authorization failure.
     let account = db.acme_accounts.iter().find(|a| a.id == req.account_id && a.ca == ca).cloned()
-        .or_else(|| db.acme_accounts.iter().find(|a| a.ca == ca).cloned());
+        .or_else(|| db.acme_accounts.iter()
+            .find(|a| a.ca == ca && (a.cadirurl == cadirurl || a.cadirurl.is_empty())).cloned());
     let eab = eab_for(core, &ca, req.eab_id);
     if matches!(ca.as_str(), "google" | "sslcom" | "sslcom-rsa" | "sslcom-ecc" | "custom") && eab.is_none() {
         return Err(AppError::bad_request(format!("{ca} requires EAB credentials")));

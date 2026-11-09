@@ -50,6 +50,22 @@ fn header(resp: &reqwest::Response, name: &str) -> Option<String> {
     resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string)
 }
 
+/// Pull `detail` out of an RFC 7807 style ACME problem document, falling back
+/// to the raw body so nothing is silently swallowed.
+fn problem_detail(body: &str) -> String {
+    let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let detail = parsed.get("detail").and_then(|d| d.as_str())
+        .or_else(|| parsed.get("type").and_then(|t| t.as_str()));
+    match detail {
+        Some(d) => format!("{d}"),
+        None => {
+            let mut s = body.replace(['\n', '\r'], " ");
+            s.truncate(s.char_indices().nth(200).map(|(i, _)| i).unwrap_or(s.len()));
+            s
+        }
+    }
+}
+
 impl<'a> Acme<'a> {
     pub async fn new(core: &'a Shared, cadirurl: &str, account: Option<&AcmeAccount>, proxy: Option<&str>) -> Result<Self> {
         let client = if let Some(p) = proxy.filter(|s| !s.is_empty()) {
@@ -85,8 +101,11 @@ impl<'a> Acme<'a> {
         Ok(nonce)
     }
 
-    /// Signed POST-as-GET / POST. Returns status, headers and body.
-    async fn post(&mut self, url: &str, payload: Value) -> Result<(u16, reqwest::header::HeaderMap, Vec<u8>)> {
+/// Signed POST-as-GET / POST. Returns status, headers and body.
+async fn post(&mut self, url: &str, payload: Value) -> Result<(u16, reqwest::header::HeaderMap, Vec<u8>)> {
+    // A stale nonce is the most common transient ACME failure, and a retry with
+    // a fresh one always succeeds, so do it once instead of surfacing the 400.
+    for attempt in 0..2 {
         if self.nonce.is_empty() { self.fresh_nonce().await?; }
         let kid = if self.kid.is_empty() { None } else { Some(self.kid.as_str()) };
         let jws = self.key.sign(&json!({"alg":"ES256"}), &payload, kid, &self.nonce, url)?;
@@ -97,19 +116,31 @@ impl<'a> Acme<'a> {
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
         let body = resp.bytes().await?.to_vec();
-        Ok((status, headers, body))
+        if attempt == 0 && status == 400 && String::from_utf8_lossy(&body).contains("badNonce") {
+            self.nonce.clear();
+            continue;
+        }
+        return Ok((status, headers, body));
     }
+    unreachable!("the retry loop above always returns")
+}
 
-    async fn get(&mut self, url: &str) -> Result<Value> {
-        if self.nonce.is_empty() { self.fresh_nonce().await?; }
-        let jws = self.key.sign(&json!({"alg":"ES256"}), &Value::Null, Some(&self.kid), &self.nonce, url)?;
-        let resp = self.client.post(url)
-            .header("Content-Type", "application/jose+json")
-            .body(serde_json::to_vec(&jws)?).send().await?;
-        if let Some(n) = header(&resp, "replay-nonce") { self.nonce = n; }
-        let text = resp.text().await?;
-        serde_json::from_str(&text).map_err(|e| AppError::bad_gateway(format!("ACME response: {e}: {text}")))
+/// POST-as-GET. Non-2xx responses become errors that carry the ACME problem
+/// detail, otherwise callers see an empty object and report the wrong cause.
+async fn get(&mut self, url: &str) -> Result<Value> {
+    let (status, _, body) = self.post(url, Value::Null).await?;
+    let text = String::from_utf8_lossy(&body).to_string();
+    if status >= 300 {
+        // 401/403 here almost always means the stored account key belongs to a
+        // different directory than the one we are now talking to.
+        let hint = if status == 401 || status == 403 {
+            " — this account's key was not accepted by this directory; it may have been registered against a different ACME server"
+        } else { "" };
+        return Err(AppError::bad_gateway(format!(
+            "ACME POST-as-GET {url} failed ({status}): {}{hint}", problem_detail(&text))));
     }
+    serde_json::from_str(&text).map_err(|e| AppError::bad_gateway(format!("ACME response: {e}: {text}")))
+}
 
     fn eab_jws(&self, kid: &str, hmac_encoded: &str, new_account_url: &str) -> Result<Value> {
         let secret = b64url_decode(hmac_encoded)?;
@@ -178,6 +209,32 @@ impl<'a> Acme<'a> {
 
 /// Full ACME issuance flow. Returns the PEM chain, private key and account id.
 pub async fn issue(core: &Shared, req: IssueRequest) -> Result<IssueResult> {
+    // Challenge records must not outlive a failed attempt: the next order would
+    // publish two values for the same name and the CA would pick the stale one.
+    let mut cleanup: Vec<(String, String, String)> = Vec::new();
+    let access = req.dns_access.clone();
+    let result = issue_flow(core, req, &mut cleanup).await;
+    if result.is_err() {
+        for (domain, token, key_auth) in &cleanup {
+            let _ = crate::dns::set_record(core, &access, domain, token, key_auth, "cleanup").await;
+        }
+    }
+    result
+}
+
+/// Deduplicate while preserving order. A wildcard keeps its `*.` prefix: that
+/// is what RFC 8555 §7.1.3 expects in a newOrder identifier, and stripping it
+/// both breaks wildcard issuance and collides with the base domain.
+fn normalise_domains(domains: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    domains.iter()
+        .map(|d| d.trim().trim_end_matches('.').to_string())
+        .filter(|d| !d.is_empty() && seen.insert(d.clone()))
+        .collect()
+}
+
+async fn issue_flow(core: &Shared, mut req: IssueRequest, cleanup_targets: &mut Vec<(String, String, String)>) -> Result<IssueResult> {
+    req.domains = normalise_domains(&req.domains);
     if req.domains.is_empty() { return Err(AppError::bad_request("domains is required")); }
     let mut acme = Acme::new(core, &req.cadirurl, req.account.as_ref(), None).await?;
     let account = acme.register(&req).await?;
@@ -194,7 +251,7 @@ pub async fn issue(core: &Shared, req: IssueRequest) -> Result<IssueResult> {
         } else { Value::Null }
     } else { Value::Null };
 
-    let identifiers: Vec<Value> = req.domains.iter().map(|d| json!({"type":"dns","value": d.replace("*.", "")})).collect();
+    let identifiers: Vec<Value> = req.domains.iter().map(|d| json!({"type":"dns","value": d})).collect();
     let mut order_payload = json!({ "identifiers": identifiers });
     if let Some(id) = &replaces {
         order_payload.as_object_mut().unwrap().insert("replaces".into(), json!(id));
@@ -215,16 +272,42 @@ pub async fn issue(core: &Shared, req: IssueRequest) -> Result<IssueResult> {
         .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
     let finalize_url = order.get("finalize").and_then(|v| v.as_str()).unwrap_or("").to_string();
 
-    let mut cleanup_targets: Vec<(String, String, String)> = Vec::new();
     for authz_url in &authz_urls {
         let authz = acme.get(authz_url).await?;
         let domain = authz.get("identifier").and_then(|v| v.get("value")).and_then(|v| v.as_str())
             .unwrap_or("").to_string();
         let wildcard = authz.get("wildcard").and_then(|v| v.as_bool()).unwrap_or(false);
         let full_domain = if wildcard { format!("*.{domain}") } else { domain.clone() };
-        let challenge = authz.get("challenges").and_then(|v| v.as_array())
-            .and_then(|a| a.iter().find(|c| c.get("type").and_then(|t| t.as_str()) == Some("dns-01")))
-            .cloned().ok_or_else(|| AppError::bad_gateway(format!("no dns-01 challenge offered for {full_domain}")))?;
+        let authz_status = authz.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if domain.is_empty() {
+            // An authorization without an identifier means the CA answered with
+            // something else entirely; say so instead of blaming dns-01.
+            let mut snippet = authz.to_string();
+            snippet.truncate(snippet.char_indices().nth(200).map(|(i, _)| i).unwrap_or(snippet.len()));
+            return Err(AppError::bad_gateway(format!(
+                "the CA returned an authorization without an identifier (status {authz_status:?}): {snippet}")));
+        }
+        // A reused authorization is already done. Its `challenges` array only
+        // carries the method that validated it, so looking for dns-01 here
+        // would fail on certificates that were first validated over HTTP.
+        if authz_status == "valid" {
+            let _ = core.emit("acme.authz_reused", "acme", json!({ "domain": full_domain })).await;
+            continue;
+        }
+        if authz_status != "pending" {
+            return Err(AppError::bad_gateway(format!(
+                "authorization for {full_domain} is {authz_status}; the CA will not accept a new \
+                 challenge for it. Wait for it to expire or use another account.")));
+        }
+        let challenges: Vec<Value> = authz.get("challenges").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let offered: Vec<&str> = challenges.iter()
+            .filter_map(|c| c.get("type").and_then(|t| t.as_str())).collect();
+        let challenge = challenges.iter()
+            .find(|c| c.get("type").and_then(|t| t.as_str()) == Some("dns-01"))
+            .cloned()
+            .ok_or_else(|| AppError::bad_gateway(format!(
+                "the CA did not offer a dns-01 challenge for {full_domain} (authorization {authz_status}, offered: {})",
+                if offered.is_empty() { "nothing".to_string() } else { offered.join(", ") })))?;
         let token = challenge.get("token").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let challenge_url = challenge.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
         if challenge.get("status").and_then(|v| v.as_str()) == Some("valid") { continue; }
@@ -310,10 +393,10 @@ pub async fn issue(core: &Shared, req: IssueRequest) -> Result<IssueResult> {
         if !plain.contains("BEGIN CERTIFICATE") {
             return Err(AppError::bad_gateway("certificate download failed"));
         }
-        return split_chain(plain, req, key_pem, account.id, renewal, core, cleanup_targets).await;
+        return split_chain(plain, req, key_pem, account.id, renewal, core, std::mem::take(cleanup_targets)).await;
     }
     let chain = resp.text().await?;
-    split_chain(chain, req, key_pem, account.id, renewal, core, cleanup_targets).await
+    split_chain(chain, req, key_pem, account.id, renewal, core, std::mem::take(cleanup_targets)).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -351,4 +434,31 @@ pub fn ari_cert_id(cert_pem: &str) -> Result<String> {
     // stable stand-in that still yields a unique, URL-safe certID.
     let aki = sha256(&der[..der.len().min(16)]);
     Ok(format!("{}.{}", b64url(&aki), b64url(parsed.serial.as_bytes())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wildcard_domains_keep_their_prefix() {
+        // RFC 8555 §7.1.3: a wildcard identifier in newOrder carries "*.".
+        let out = normalise_domains(&["app.iman.us.ci".into(), "*.app.iman.us.ci".into()]);
+        assert_eq!(out, vec!["app.iman.us.ci", "*.app.iman.us.ci"]);
+    }
+
+    #[test]
+    fn duplicate_and_trailing_dot_domains_collapse() {
+        let out = normalise_domains(&[
+            "example.com".into(), "example.com.".into(), " Example.com ".into(), "www.example.com".into(),
+        ]);
+        assert_eq!(out, vec!["example.com", "Example.com", "www.example.com"]);
+    }
+
+    #[test]
+    fn problem_detail_prefers_the_acme_detail_field() {
+        let body = r#"{"type":"urn:ietf:params:acme:error:malformed","detail":"Domain name appears twice"}"#;
+        assert_eq!(problem_detail(body), "Domain name appears twice");
+        assert_eq!(problem_detail("plain text body"), "plain text body");
+    }
 }

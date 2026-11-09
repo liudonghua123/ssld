@@ -337,7 +337,9 @@
     const tbody = $('#accessTable tbody');
     if (!S.accesses.length) { tbody.innerHTML = '<tr><td colspan="5" class="table-empty">No credentials. Add a DNS or host provider key.</td></tr>'; return; }
     const summary = (a) => {
-      const keys = Object.keys(a.config || {}).filter(k => !(a.config[k] === '' || a.config[k] === null));
+      // `mode`/`endpoint` are switches, not credentials worth listing.
+      const control = new Set(['mode', 'endpoint', 'ignore_ssl']);
+      const keys = Object.keys(a.config || {}).filter(k => !control.has(k) && !(a.config[k] === '' || a.config[k] === null));
       if (!keys.length) return 'no fields set';
       return keys.map(k => (a.config[k] === '******' ? `${k} ••••` : k)).join(', ');
     };
@@ -477,6 +479,9 @@
     server_url: { label: 'Server URL', span: true },
     credentials: { label: 'acme-dns account', textarea: true, span: true, hint: 'JSON returned when the acme-dns account was registered' },
     key_length: { label: 'Key length' },
+    test_domain: { label: 'Test domain', placeholder: 'shop.example.com', hint: 'Optional. The test writes one TXT record here, reads it back and deletes it.' },
+    zone: { label: 'Zone', placeholder: 'example.com', hint: 'Optional. Only needed when the zone differs from the domain suffix, or the account holds several.' },
+    zone_id: { label: 'Zone ID', hint: 'Optional. Skips zone discovery entirely.' },
   };
   const humanize = (key) => key.replace(/_/g, ' ').replace(/^\w/, c => c.toUpperCase());
 
@@ -535,6 +540,33 @@
       <div class="form-field span-2"><span class="field-hint">Store a key, a password, or both. Both are accepted; the active method is what gets used.</span></div>`;
   }
 
+  // Cloudflare accepts two unrelated credential shapes. Sending a token with an
+  // account email makes Cloudflare treat it as a Global API key and reject it,
+  // so the form asks which one is being used instead of guessing.
+  function cloudflareFields(config) {
+    const mode = config.mode === 'global_key' ? 'global_key'
+      : config.mode === 'token' ? 'token'
+        : (config.email ? 'global_key' : 'token');
+    return `
+      <div class="form-field span-2"><label>Authentication</label><select id="cfMode">
+        <option value="token" ${mode === 'token' ? 'selected' : ''}>API token</option>
+        <option value="global_key" ${mode === 'global_key' ? 'selected' : ''}>Global API key and account email</option>
+      </select></div>
+      <div class="form-field span-2" data-auth-block="token">
+        <label>API token</label>
+        <input data-field="api_key" data-kind="text" type="password" value="${esc(config.api_key || '')}" autocomplete="off" spellcheck="false">
+        <span class="field-hint">Needs Zone:Read and DNS:Edit on the zone you will issue for.</span>
+      </div>
+      <div class="form-field" data-auth-block="global_key">
+        <label>Account email</label>
+        <input data-field="email" data-kind="text" value="${esc(config.email || '')}" autocomplete="off">
+      </div>
+      <div class="form-field" data-auth-block="global_key">
+        <label>Global API key</label>
+        <input data-field="api_key" data-kind="text" type="password" value="${esc(config.api_key || '')}" autocomplete="off" spellcheck="false">
+      </div>`;
+  }
+
   function credFieldsHtml(kind, provider, config) {
     const entry = providerEntry(kind, provider);
     if (!entry) return '<p class="field-note">Pick a provider to see the fields it needs.</p>';
@@ -542,13 +574,29 @@
     if (provider === 'ssh') return sshFields(config || {});
     const keys = String(entry.detail || '').split(',').map(s => s.trim()).filter(Boolean);
     if (!keys.length) return '<p class="field-note">This provider needs no credentials beyond the account it runs under.</p>';
-    return keys.map(k => credInput(k, (config || {})[k])).join('');
+    if (provider === 'cloudflare') return cloudflareFields(config || {}) + dnsExtras(config);
+    const own = keys.map(k => credInput(k, (config || {})[k])).join('');
+    if (kind !== 'dns') return own;
+    return own + dnsExtras(config);
+  }
+
+  // Optional fields every DNS provider shares: a domain to exercise the write
+  // path against, and a zone override for unusual suffixes.
+  function dnsExtras(config) {
+    return `
+      <p class="field-note span-2">Optional — how the credential test behaves</p>
+      ${credInput('test_domain', (config || {}).test_domain)}
+      ${credInput('zone', (config || {}).zone)}`;
   }
 
   function syncSshMode() {
     const mode = $('#sshMode')?.value;
-    if (!mode) return;
-    $$('#credFields [data-auth-block]').forEach(el => { el.hidden = el.dataset.authBlock !== mode; });
+    if (mode) {
+      $$('#credFields [data-auth-block]').forEach(el => { el.hidden = el.dataset.authBlock !== mode; });
+      return;
+    }
+    const cfMode = $('#cfMode')?.value;
+    if (cfMode) $$('#credFields [data-auth-block]').forEach(el => { el.hidden = el.dataset.authBlock !== cfMode; });
   }
 
   function collectCredConfig() {
@@ -576,6 +624,12 @@
       cfg.mode = mode;
       if (mode === 'password') delete cfg.key;
       else delete cfg.password;
+    }
+    const cfMode = $('#cfMode')?.value;
+    if (cfMode) {
+      cfg.mode = cfMode;
+      // Only the free-text pair belongs to the global-key method.
+      if (cfMode === 'token') delete cfg.email;
     }
     return cfg;
   }
@@ -613,6 +667,7 @@
         const a = await save();
         const r = await post(`/api/v1/accesses/${a.id}/test`);
         const detail = r.detail || {};
+        if (detail.summary) return `${a.provider}: ${detail.summary}`;
         const summary = detail.reachable === false ? 'provider not reachable'
           : detail.auth ? `reachable, ${detail.auth} auth` : 'provider reachable';
         return `${a.provider}: ${summary}${detail.output ? ` (${String(detail.output).trim()})` : ''}`;
@@ -634,12 +689,16 @@
       const entry = providerEntry(kind, provider);
       $('#credProviderHint').textContent = provider === 'ssh'
         ? 'Unlocks password and private key authentication, plus optional pre and post deploy commands.'
-        : entry ? `${entry.name} · ${(String(entry.detail || '').split(',').filter(Boolean).length)} fields` : '';
+        : provider === 'cloudflare'
+          ? 'Cloudflare · an API token, or a Global API key together with the account email'
+          : entry ? `${entry.name} · ${(String(entry.detail || '').split(',').filter(Boolean).length)} fields` : '';
       syncSshMode();
     };
     $('#credKind').addEventListener('change', renderProviders);
     $('#credProvider').addEventListener('change', renderFields);
-    $('#credFields').addEventListener('change', (ev) => { if (ev.target.id === 'sshMode') syncSshMode(); });
+    $('#credFields').addEventListener('change', (ev) => {
+      if (ev.target.id === 'sshMode' || ev.target.id === 'cfMode') syncSshMode();
+    });
     renderProviders();
   }
 
@@ -1347,7 +1406,9 @@
       if (await act('access-test', async id => {
         const d = await post(`/api/v1/accesses/${id}/test`);
         const detail = d.detail || {};
-        toast(detail.reachable === false ? `${d.provider} is not reachable` : `${d.provider} reachable${detail.auth ? ` via ${detail.auth}` : ''}`, detail.reachable === false);
+        toast(detail.summary ? `${d.provider}: ${detail.summary}`
+          : detail.reachable === false ? `${d.provider} is not reachable`
+            : `${d.provider} reachable${detail.auth ? ` via ${detail.auth}` : ''}`, detail.reachable === false);
       })) return;
       if (await act('access-edit', async id => { accessModal(S.accesses.find(a => a.id === Number(id))); })) return;
       if (await act('access-delete', async id => { await del(`/api/v1/accesses/${id}`); await loadViewData('credentials'); })) return;

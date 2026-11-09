@@ -69,7 +69,7 @@
 | --- | --- |
 | GET / POST | `/accesses` |
 | GET / PUT / DELETE | `/accesses/{id}`、`/accesses/{ids}` |
-| POST | `/accesses/{id}/test` 连通性测试 |
+| POST | `/accesses/{id}/test` 凭据测试：先验证认证与可见 zone，配置了 `test_domain` 时再做「写入 → 读回 → 删除」的往返 |
 | GET | `/accesses/{id}/sites` 凭据下站点列表 |
 | GET | `/access-types` DNS / 主机类型枚举 |
 | GET / POST | `/eab` |
