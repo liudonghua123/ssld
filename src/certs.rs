@@ -25,6 +25,9 @@ pub fn list(core: &Shared, search: &str, status: &str, limit: usize) -> Vec<Valu
             "days_left": days, "status": state,
             "key_algorithm": c.key_algorithm, "signature_algorithm": c.signature_algorithm,
             "serial": c.serial, "workflow_id": c.workflow_id,
+            // Issuance context, so the console can offer "renew this one" and
+            // a workflow node can link to an existing certificate.
+            "ca": c.ca, "algorithm": c.algorithm, "dns_access_id": c.dns_access_id,
             "created_at": c.created_at, "updated_at": c.updated_at
         }))
     }).collect();
@@ -45,8 +48,19 @@ pub fn find_matching(core: &Shared, domains: &[String], end_day: i64) -> Option<
         .max_by_key(|c| c.id)
 }
 
+/// The parameters that produced a certificate. Stored with the certificate so
+/// it can be renewed from the vault without asking the operator to retype the
+/// domain list, CA and DNS credential.
+#[derive(Clone, Debug, Default)]
+pub struct IssueContext {
+    pub ca: String,
+    pub email: String,
+    pub algorithm: String,
+    pub dns_access_id: i64,
+}
+
 pub fn save(core: &Shared, name: &str, source: &str, cert_pem: &str, key_pem: &str, issuer_pem: &str,
-            history_id: &str, workflow_id: i64) -> Result<Cert> {
+            history_id: &str, workflow_id: i64, ctx: IssueContext) -> Result<Cert> {
     crypto::validate_pair(cert_pem, key_pem)?;
     let p = crypto::parse_certificate(cert_pem)?;
     let existing = core.store.snapshot().certs.into_iter().find(|c| c.sha256 == p.sha256);
@@ -62,6 +76,7 @@ pub fn save(core: &Shared, name: &str, source: &str, cert_pem: &str, key_pem: &s
         start_time: p.not_before, end_time: p.not_after, end_day: p.days_left,
         workflow_id, signature_algorithm: p.signature_algorithm, key_algorithm: p.key_algorithm,
         serial: p.serial,
+        ca: ctx.ca, email: ctx.email, algorithm: ctx.algorithm, dns_access_id: ctx.dns_access_id,
     };
     let saved = core.store.mutate(|db| {
         let mut c = cert.clone(); c.id = next_id(db, "cert");
@@ -71,7 +86,7 @@ pub fn save(core: &Shared, name: &str, source: &str, cert_pem: &str, key_pem: &s
 }
 
 pub async fn import(core: &Shared, input: CertInput) -> Result<Cert> {
-    let cert = save(core, &input.name, "upload", &input.cert, &input.key, &input.issuer_cert, "", 0)?;
+    let cert = save(core, &input.name, "upload", &input.cert, &input.key, &input.issuer_cert, "", 0, IssueContext::default())?;
     let _ = core.emit("cert.imported", "cert", json!({ "id": cert.id, "domains": cert.domains, "issuer": cert.issuer })).await;
     Ok(cert)
 }
@@ -104,6 +119,11 @@ pub async fn inspect(core: &Shared, id: i64) -> Result<Value> {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ApplyRequest {
+    /// Link the order to a certificate already in the vault. Its issuance
+    /// context (domains, CA, algorithm, contact, DNS credential) fills every
+    /// field left empty here, so a workflow can renew an existing certificate
+    /// by id instead of repeating the configuration.
+    pub cert_id: i64,
     pub name: String,
     pub domains: Vec<String>,
     pub ca: String,
@@ -146,12 +166,39 @@ fn eab_for(core: &Shared, ca: &str, eab_id: i64) -> Option<Eab> {
 /// Issue (or reuse) a certificate. This is the single implementation behind
 /// `POST /api/v1/certificates/apply`, the workflow `apply` node and the MCP
 /// `issue_and_deploy` tool.
-pub async fn apply_certificate(core: &Shared, req: ApplyRequest) -> Result<ApplyOutcome> {
-    if req.domains.is_empty() { return Err(AppError::bad_request("domains is required")); }
-    let db = core.store.snapshot();
+pub async fn apply_certificate(core: &Shared, mut req: ApplyRequest) -> Result<ApplyOutcome> {
     let end_day = if req.end_day > 0 { req.end_day } else {
         core.setting("renew_before_days").and_then(|v| v.parse().ok()).unwrap_or(30)
     };
+    // A linked certificate supplies whatever the caller left blank. Explicit
+    // values always win, so the node can still override one field.
+    if req.cert_id > 0 {
+        let linked = get(core, req.cert_id)?;
+        if req.domains.is_empty() { req.domains = linked.domains.clone(); }
+        if req.ca.is_empty() { req.ca = linked.ca.clone(); }
+        if req.algorithm.trim().is_empty() { req.algorithm = linked.algorithm.clone(); }
+        if req.email.is_empty() { req.email = linked.email.clone(); }
+        if req.dns_access_id == 0 { req.dns_access_id = linked.dns_access_id; }
+        if req.name.trim().is_empty() { req.name = linked.name.clone(); }
+        // Reuse would still work, so only complain when a new order would
+        // actually need a DNS credential the linked certificate never had.
+        if req.dns_access_id == 0 && !req.force && find_matching(core, &req.domains, end_day).is_none() {
+            return Err(AppError::bad_request(format!(
+                "certificate {} was imported without a DNS credential; pick one for this order", req.cert_id)));
+        }
+    }
+    if req.domains.is_empty() { return Err(AppError::bad_request("domains is required")); }
+    let db = core.store.snapshot();
+    // Reuse comes first: it needs neither a CA nor a contact address, and a
+    // workflow that links to a still-valid certificate must not fail because
+    // the ACME registration fields happen to be blank.
+    if !req.force {
+        if let Some(existing) = find_matching(core, &req.domains, end_day) {
+            let _ = core.emit("cert.reused", "cert", json!({ "id": existing.id, "domains": req.domains, "days_left": crypto::days_left(&existing.end_time) })).await;
+            return Ok(ApplyOutcome { cert: existing, reused: true, renewed: false,
+                detail: json!({ "reason": "existing certificate still outside renewal window" }) });
+        }
+    }
     let ca = if req.ca.is_empty() { core.setting("default_ca").unwrap_or_else(|| "letsencrypt".into()) } else { req.ca.clone() };
     let algorithm = if req.algorithm.trim().is_empty() {
         core.setting("default_algorithm").unwrap_or_else(|| "RSA2048".into())
@@ -164,13 +211,6 @@ pub async fn apply_certificate(core: &Shared, req: ApplyRequest) -> Result<Apply
     let email = if req.email.is_empty() { core.config.acme.contact_email.clone() } else { req.email.clone() };
     if email.is_empty() { return Err(AppError::bad_request("contact email is required for ACME registration")); }
 
-    if !req.force {
-        if let Some(existing) = find_matching(core, &req.domains, end_day) {
-            let _ = core.emit("cert.reused", "cert", json!({ "id": existing.id, "domains": req.domains, "days_left": crypto::days_left(&existing.end_time) })).await;
-            return Ok(ApplyOutcome { cert: existing, reused: true, renewed: false,
-                detail: json!({ "reason": "existing certificate still outside renewal window" }) });
-        }
-    }
     let dns_access: Access = db.accesses.iter().find(|a| a.id == req.dns_access_id && a.kind == "dns")
         .cloned().ok_or_else(|| AppError::not_found("DNS credential not found"))?;
     // Reuse a stored account only when it was registered against the directory
@@ -194,6 +234,8 @@ pub async fn apply_certificate(core: &Shared, req: ApplyRequest) -> Result<Apply
     } else {
         req.nameservers.clone()
     };
+    let ctx = IssueContext { ca: ca.clone(), email: email.clone(), algorithm: algorithm.clone(),
+        dns_access_id: req.dns_access_id };
     let issue_req = IssueRequest {
         domains: req.domains.clone(), ca: ca.clone(), cadirurl, email, algorithm,
         dns_access, eab, account, max_wait: req.max_wait.max(1),
@@ -205,7 +247,7 @@ pub async fn apply_certificate(core: &Shared, req: ApplyRequest) -> Result<Apply
     let outcome: std::result::Result<IssueResult, AppError> = acme::issue(core, issue_req).await;
     match outcome {
         Ok(issued) => {
-            let cert = save(core, &req.name, "workflow", &issued.cert_pem, &issued.key_pem, &issued.issuer_pem, &req.history_id, req.workflow_id)?;
+            let cert = save(core, &req.name, "workflow", &issued.cert_pem, &issued.key_pem, &issued.issuer_pem, &req.history_id, req.workflow_id, ctx)?;
             let event = if had_existing { "cert.renewal.succeeded" } else { "cert.issued" };
             let _ = core.emit(event, "acme", json!({
                 "id": cert.id, "domains": cert.domains, "issuer": cert.issuer,

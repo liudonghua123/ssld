@@ -113,14 +113,9 @@ pub const KEY_ALGORITHMS: &[Spec] = &[
     ("EC384", "ECDSA P-384", "ec"),
 ];
 
-/// (channel, display name, config fields)
-pub const NOTIFY_CHANNELS: &[Spec] = &[
-    ("mail", "SMTP mail", "sender,receiver,password,smtpHost,smtpPort,smtpTLS,enabled"),
-    ("webhook", "Generic webhook", "url,data,method,headers,ignore_ssl,enabled"),
-    ("dingtalk", "DingTalk", "webhook,secret,enabled"),
-    ("feishu", "Feishu / Lark", "webhook,secret,enabled"),
-    ("workwx", "WeCom", "url,data,enabled"),
-];
+/// Notification channels are described in `notify`, next to the code that
+/// sends them, so a field cannot exist in the catalog without being consumed.
+pub fn notify_channels() -> Value { crate::notify::catalog() }
 
 /// (node type, category, description)
 pub const NODE_TYPES: &[Spec] = &[
@@ -184,6 +179,9 @@ pub const EVENTS: &[Spec] = &[
     ("ca.created", "Private CA created", ""),
     ("ca.deleted", "Private CA deleted", ""),
     ("leaf.issued", "Private leaf issued", ""),
+    ("channel.created", "Notification channel created", ""),
+    ("channel.updated", "Notification channel updated", ""),
+    ("channel.deleted", "Notification channel deleted", ""),
     ("channel.test", "Notification test", ""),
     ("notify.failed", "Notification failed", ""),
     ("webhook.delivery_failed", "Webhook delivery failed", "Exhausted retries"),
@@ -264,7 +262,7 @@ pub fn catalog() -> Value {
         })).collect()),
         "certificate_authorities": list(CA_PROVIDERS),
         "key_algorithms": list(KEY_ALGORITHMS),
-        "notification_channels": list(NOTIFY_CHANNELS),
+        "notification_channels": notify_channels(),
         "workflow_node_types": list(NODE_TYPES),
         "events": list(EVENTS),
         "monitor_types": MONITOR_TYPES,

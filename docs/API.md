@@ -6,7 +6,7 @@
 { "code": 0, "message": "ok", "data": { } }
 ```
 
-错误时 `code` 为 HTTP 状态码，`message` 为可读原因，`data` 为 `null`。除显式标注的端点外，请求体为 JSON。所有 103 个端点也可通过 `GET /api/v1/endpoints` 与 `GET /api/v1/openapi.json` 以机器可读形式取得。
+错误时 `code` 为 HTTP 状态码，`message` 为可读原因，`data` 为 `null`。除显式标注的端点外，请求体为 JSON。所有 104 个端点也可通过 `GET /api/v1/endpoints` 与 `GET /api/v1/openapi.json` 以机器可读形式取得。
 
 **鉴权**：本地模式下无需凭证；设置 `SSLD_API_KEY` 或 `SSLD_AUTH_REQUIRED=1` 后需要 `Authorization: Bearer <token>` 或 `ssld_session` Cookie。`POST /api/v1/auth/login` 获取 token。`/api/v1/health`、`/api/v1/version`、`/api/v1/auth/login`、`/api/v1/auth/captcha`、`/api/v1/openapi.json` 与静态资源始终公开。
 
@@ -38,7 +38,7 @@
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/certificates?search=&status=&limit=` | 列表 |
+| GET | `/certificates?search=&status=&limit=` | 列表；每条带 `ca`、`algorithm`、`dns_access_id`，即当初签发时的上下文，可被 `cert_id` 关联继承 |
 | POST | `/certificates/import` | 导入 `{cert, key, issuer_cert}`，解析 PEM 并校验配对 |
 | POST | `/certificates/apply` | ACME 申请。见下方 ApplyRequest |
 | POST | `/certificates/preview` | `{cert}` 只解析不入库 |
@@ -55,11 +55,23 @@
   "domains": ["www.example.org", "*.example.org"],
   "ca": "letsencrypt", "cadirurl": "", "email": "ops@example.org",
   "algorithm": "RSA2048", "dns_access_id": 1, "eab_id": 0, "account_id": 0,
+  "cert_id": 0,
   "end_day": 30, "max_wait": 120, "certificate_timeout": 60,
   "ari_enabled": true, "skip_check": false, "force": false,
   "nameservers": ["1.1.1.1:53"], "workflow_id": 0, "history_id": ""
 }
 ```
+
+`cert_id` 指向一张已存在的证书，用来**继承签发参数**而不是重新录入。填了它以后，只从那张证书补齐本次请求里为空的字段（`domains`、`ca`、`algorithm`、`email`、`dns_access_id`、`name`），显式传入的值永远优先：
+
+```bash
+# 只给证书 id：域名、CA、算法、邮箱、DNS 凭据都继承
+curl -X POST http://127.0.0.1:7979/api/v1/certificates/apply \
+  -H 'Content-Type: application/json' -d '{"cert_id": 1}'
+# → {"reused": true, "reason": "existing certificate still outside renewal window"}
+```
+
+因此只填 `cert_id` 是合法的——不需要 `domains`，也不需要 `email`。复用判断（证书仍在续期窗口之外就直接返回既有证书）会先于「校验 CA / 联系邮箱」执行，否则关联一张仍在有效期内、但没记邮箱的证书会被无理由拒绝。`cert_id` 不存在时返回 `404 certificate not found`，不会静默用空值继续。
 
 `nameservers` 可省略，省略时用服务端 `acme.nameservers`。它决定触发挑战前用哪些解析器确认 TXT：DNS-01 只认解析器答案，厂商 API 能读回记录并不代表权威服务器已经在应答这个新名字（Cloudflare 实测差 2–4 秒），因此名字解析不到时会**中止签发**并说明原因，而不是把 `NXDOMAIN` 丢给 CA。需要跳过确认时用 `skip_check`。
 
@@ -109,15 +121,31 @@ Cloudflare 只使用 API token（字段 `api_key`，以 `Authorization: Bearer` 
 
 `unsupported` 的 provider 在**凭据测试和签发两步都会直接返回原因**，不会先发一个必然 401 的请求再把 401 当成凭据问题报出来。替代路径：改用 `webhook`（自定义 DNS 适配器），或给 `_acme-challenge` 加一条 CNAME 指向 acme-dns。
 
-## 5. 通知渠道 / Notification channels (5)
+## 5. 通知渠道 / Notification channels (6)
 
-| 方法 | 路径 |
-| --- | --- |
-| GET / POST | `/channels` |
-| PUT / DELETE | `/channels/{id}`、`/channels/{ids}` |
-| POST | `/channels/{id}/test` |
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET / POST | `/channels` | 列表 / 创建 |
+| PUT / DELETE | `/channels/{id}`、`/channels/{ids}` | 更新 / 批量删除 |
+| POST | `/channels/{id}/test` | 用已保存的配置发一条测试消息；渠道被停用时直接报错 |
+| POST | `/channels/test` | 用**请求体里的草稿配置**发测试消息，不需要先保存 |
 
 类型：`mail`、`webhook`、`dingtalk`、`feishu`、`workwx`。
+
+渠道的字段表只有一份，放在 `notify.rs` 里，同时供三处使用：`GET /capabilities` 的 `notify_channels[]`（控制台据此生成表单）、`validate()`（保存时校验）、`send()`（发送时取值）。三者读同一张表，不会出现「表单让填的字段发送时不认」这种漂移。
+
+```json
+{ "name": "Ops mail", "kind": "mail",
+  "config": { "smtpHost": "smtp.example.com", "smtpPort": 465,
+              "sender": "ssld@example.com", "receiver": "ops@example.com",
+              "password": "app-password", "smtpTLS": "1", "enabled": "1" } }
+```
+
+* `kind`（别名 `type`，旧客户端两种拼写都收）必须是上表五种之一。
+* 缺少必填字段的渠道**在保存时就被拒**，例如 `webhook channel requires \`url\` (Endpoint URL)`；`method` 只接受 `POST`/`PUT`/`GET`。一个永远发不出去的渠道没有存在价值，所以不让它进库。
+* 列表返回 `kind`、`kind_name`、`config`（密钥字段为 `******`）、`summary`（一行目标描述，不含密钥，如 `hooks.example.com/services/T00/B00` 或 `ops@example.com via smtp.example.com:465`）与 `enabled`。
+* 更新时把 `******` 原样传回表示「保留原值」，它不会被当成空值而报缺失。
+* `webhook` 与 `workwx` 支持 `data`（请求体模板）与 `headers`，值里可用占位符 `__subject__`、`__body__`、`__workflow__`、`__status__`、`__run_id__`、`__cert_domains__`、`__cert_end_time__`、`__timestamp__`。`dingtalk` / `feishu` 的 `secret` 是可选的：配了才做签名，没配就不带签名参数（用空串签名会被对方拒绝）。
 
 ## 6. 工作流 / Workflows (14)
 
@@ -138,11 +166,48 @@ Cloudflare 只使用 API token（字段 `api_key`，以 `Authorization: Bearer` 
 
 ```json
 { "name": "edge pipeline", "domains": ["shop.example.org"], "ca": "letsencrypt",
-  "dns_access_id": 1, "deploy_target": "localhost", "deploy_access_id": 0,
-  "notify_channel": "", "active": true }
+  "dns_access_id": 1, "cert_id": 0, "deploy_target": "localhost", "deploy_access_id": 0,
+  "notify_channels": ["1", "2"], "notify_channel": "", "active": true }
 ```
 
+`cert_id > 0` 时 `domains` 可以为空——apply 节点直接继承该证书的域名与签发参数（见 §3 的 `cert_id`）。`notify_channels` 是渠道 id 数组，旧字段 `notify_channel`（单个 id 或类型名）仍然接受。
+
 节点类型：`start`、`end`、`default`、`branch`、`condition`、`execute_result_branch`、`execute_result_condition`、`apply`、`deploy`、`upload`、`notify`、`private_ca`。
+
+### 调度 / Schedule
+
+`exec_time` 决定自动执行的时间。`type` 取 `day` / `week` / `month`，配 `hour`、`minute`（UTC）：
+
+```json
+{ "type": "week",  "weekdays": [1, 3, 5], "hour": 3, "minute": 0 }
+{ "type": "month", "month_days": [1, 15, 0], "hour": 4, "minute": 30 }
+{ "type": "day",   "interval_days": 3, "anchor": "2026-01-01", "hour": 2, "minute": 0 }
+```
+
+| 字段 | 含义 |
+| --- | --- |
+| `weekdays` | 指定星期几，`1`=周一 … `7`=周日，可多选 |
+| `month_days` | 指定每月几号，`1`-`31`，**`0` 表示当月最后一天**（按实际月份与闰年计算），可多选 |
+| `interval_days` | 每隔 N 天，仅在 `type=day` 时有意义；`1` 等同于每天 |
+| `anchor` | 间隔计数的相位锚点，`YYYY-MM-DD`；不填默认 `2024-01-01` |
+| `week` / `month` | 旧版单值字段，仅在 `weekdays` / `month_days` 为空时生效，保证旧数据不改也能照常触发 |
+
+`anchor` 不是可有可无的装饰：没有稳定锚点，「每 3 天」的相位会跟着进程启动日漂移，同一份配置在不同机器上触发日不一样。
+
+`GET /workflows` 每条记录额外带一个 `schedule`，是上面配置的自然语言回读（如 `1st, 15th, last day at 04:30 UTC`、`Monday, Wednesday, Friday at 03:00 UTC`），由 `describe_schedule()` 生成，和实际匹配逻辑共用同一套解析。
+
+### notify 节点
+
+```json
+{ "node_type": "notify", "config": {
+    "channels": ["1", "2"],
+    "subject": "__workflow__ finished: __status__",
+    "body": "Certificate for __cert_domains__ valid until __cert_end_time__ (run __run_id__)" } }
+```
+
+占位符：`__workflow__`、`__workflow_id__`、`__run_id__`、`__status__`、`__cert_domains__`、`__cert_end_time__`、`__timestamp__`，与 webhook 模板同一套词汇。`__status__` 取的是**上一个业务节点**的结果，不是 `HashMap` 里的最后一个值——分支、条件这类结构节点会继承前一个节点的状态而不是覆盖它。
+
+一个渠道都没选时节点直接失败并提示 `notify node has no channel; pick one in the inspector`，不会静默当作成功；多渠道部分失败时返回 `sent 1, 1 failed` 并附上每个失败渠道的原因。
 
 ## 7. 监控 / Monitors (10)
 

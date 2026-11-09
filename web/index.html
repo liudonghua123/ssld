@@ -35,6 +35,7 @@
       <button class="nav-item" data-view="monitors"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2.5 10s3-5 7.5-5 7.5 5 7.5 5-3 5-7.5 5-7.5-5-7.5-5z"/><circle cx="10" cy="10" r="2.2"/></svg><span>Monitors</span></button>
       <p class="nav-group">Connect</p>
       <button class="nav-item" data-view="webhooks"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M7 12.5 3.5 9a3.2 3.2 0 0 1 4.5-4.5l2 2M13 7.5 16.5 11a3.2 3.2 0 0 1-4.5 4.5l-2-2"/><path d="M8 12l4-4"/></svg><span>Webhooks</span><span class="nav-count" id="navHookCount"></span></button>
+      <button class="nav-item" data-view="channels"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6.5 10 3l7 3.5v7L10 17l-7-3.5z"/><path d="M3 6.5 10 10l7-3.5M10 10v7"/></svg><span>Channels</span><span class="nav-count" id="navChannelCount"></span></button>
       <button class="nav-item" data-view="events"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15z"/><path d="M10 6v4.5l3 1.8"/></svg><span>Event stream</span></button>
       <button class="nav-item" data-view="credentials"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="4.5" width="15" height="11" rx="1.5"/><path d="M2.5 8.5h15M6 12.5h3"/></svg><span>Credentials</span></button>
       <p class="nav-group">Build</p>
@@ -131,6 +132,12 @@
       <div class="split-panels"><article class="panel"><header class="panel-head"><h2>Defined workflows</h2><span class="panel-meta" id="wfCount"></span></header><div id="workflowList" class="stack-list"></div></article><article class="panel"><header class="panel-head"><h2>Recent runs</h2><span class="panel-meta">newest first</span></header><div id="runList" class="stack-list"></div></article></div>
     </section>
 
+    <section class="view" id="view-channels" aria-label="Notification channels">
+      <div class="title-row"><div><h1>Channels</h1><p class="finding">Where a workflow reports its result: mail, webhook, DingTalk, Feishu or WeCom.</p></div><div class="title-actions"><button class="btn btn-primary" id="addChannelButton">New channel</button></div></div>
+      <div class="hook-stats" id="channelStats"></div>
+      <article class="panel"><header class="panel-head"><h2>Configured channels</h2><span class="panel-meta" id="channelCount"></span></header><div id="channelList" class="stack-list"></div></article>
+    </section>
+
     <section class="view" id="view-monitors" aria-label="Monitors">
       <div class="title-row"><div><h1>Monitors</h1><p class="finding">Live TLS checks, certificate chains and anomaly alerts.</p></div><div class="title-actions"><button class="btn btn-secondary" id="templateButton">Download template</button><button class="btn btn-primary" id="addMonitorButton">Add monitor</button></div></div>
       <article class="panel"><table class="data-table" id="monitorTable"><thead><tr><th>Name</th><th>Target</th><th>Type</th><th class="num">Cycle</th><th>Last check</th><th>State</th><th></th></tr></thead><tbody></tbody></table></article>
@@ -171,9 +178,8 @@
     </section>
 
     <section class="view" id="view-settings" aria-label="Settings">
-      <div class="title-row"><div><h1>Settings</h1><p class="finding">Runtime preferences, notification channels and the open API key.</p></div><div class="title-actions"><button class="btn btn-primary" id="saveSettingsButton">Save changes</button></div></div>
+      <div class="title-row"><div><h1>Settings</h1><p class="finding">Runtime preferences and the open API key.</p></div><div class="title-actions"><button class="btn btn-primary" id="saveSettingsButton">Save changes</button></div></div>
       <div class="settings-grid" id="settingsGrid"></div>
-      <article class="panel"><header class="panel-head"><h2>Notification channels</h2><button class="text-button" id="addChannelButton">Add channel</button></header><div id="channelList" class="stack-list"></div></article>
     </section>
   </main>
 </div>

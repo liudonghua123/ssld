@@ -174,7 +174,7 @@ pub async fn workflow_issue(core: &Shared, config: &Value, workflow_id: i64, his
     let end_day = i("end_day", 30);
     if let Some(existing) = core.store.snapshot().leaves.iter()
         .find(|l| l.ca_id == ca_id && l.cn == cn && l.san == san && crypto::days_left(&l.not_after) > end_day) {
-        if let Ok(cert) = crate::certs::save(core, &name, "private_ca", &existing.cert, &existing.key, "", history_id, workflow_id) {
+        if let Ok(cert) = crate::certs::save(core, &name, "private_ca", &existing.cert, &existing.key, "", history_id, workflow_id, crate::certs::IssueContext::default()) {
             return Ok(cert);
         }
     }
@@ -182,5 +182,5 @@ pub async fn workflow_issue(core: &Shared, config: &Value, workflow_id: i64, his
         ca_id, cn, san, usage: i("usage", 0), key_length: i("key_length", 2048),
         valid_days: i("valid_days", 365), algorithm: String::new(),
     }).await?;
-    crate::certs::save(core, &name, "private_ca", &leaf.cert, &leaf.key, "", history_id, workflow_id)
+    crate::certs::save(core, &name, "private_ca", &leaf.cert, &leaf.key, "", history_id, workflow_id, crate::certs::IssueContext::default())
 }

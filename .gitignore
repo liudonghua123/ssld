@@ -3,6 +3,10 @@
 /.smoke-data
 /.verify-data
 /.cf-data
+# test instances started by the e2e suites and the UI walkthrough
+/.*-data
+/.*-data.log
+/.*-tmp
 *.backup.json
 *.corrupt.*.json
 .DS_Store

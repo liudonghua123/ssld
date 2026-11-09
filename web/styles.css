@@ -398,6 +398,18 @@ a:hover { text-decoration: underline; }
 .check-line { display: flex; align-items: center; gap: 8px; font-size: var(--fs-small); color: var(--text); }
 .check-line input { accent-color: var(--accent); }
 .sub-inline { font-family: "IBM Plex Mono", monospace; font-size: 12px; color: var(--muted); }
+
+/* ---- schedule picker ---------------------------------------------------- */
+.day-picker { display: flex; flex-wrap: wrap; gap: 4px; }
+.day-toggle { min-width: 34px; height: 28px; padding: 0 6px; border: 1px solid var(--border); border-radius: 4px; background: var(--surface); color: var(--muted); font-family: "IBM Plex Mono", monospace; font-size: 11px; transition: border-color .25s var(--e2), color .25s var(--e2), background .25s var(--e2); }
+.day-toggle:hover { color: var(--text); background: var(--raised); }
+.day-toggle.is-on { border-color: var(--accent); color: var(--accent); background: var(--raised); }
+.schedule-summary { font-size: var(--fs-small); color: var(--muted); }
+.schedule-summary strong { color: var(--text); font-weight: 500; }
+.channel-picker { display: flex; flex-direction: column; gap: 7px; padding: 10px; background: var(--raised); border-radius: var(--radius-card); max-height: 190px; overflow-y: auto; }
+.channel-picker .check-item { align-items: flex-start; line-height: 1.45; }
+/* A checkbox inside a form field must not inherit the 34px control box. */
+.form-field input[type="checkbox"] { width: 15px; height: 15px; min-width: 15px; padding: 0; margin: 2px 0 0; flex: none; }
 .modal.is-wide { width: min(780px, 100%); }
 #modalError.is-ok { color: var(--positive); }
 

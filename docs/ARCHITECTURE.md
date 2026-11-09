@@ -16,7 +16,7 @@
                     ┌──────────────────────────────────────────┐
    Browser  ──────▶ │  /  /app.js  /styles.css  (include_str!) │
    MCP client ────▶ │  /mcp                JSON-RPC 2.0        │
-   REST client ───▶ │  /api/v1/*            103 endpoints      │
+   REST client ───▶ │  /api/v1/*            104 endpoints      │
    Legacy client ▶│  /v1/{group}/{action}  gateway        │
                     └──────────────────┬───────────────────────┘
                                        │ auth_middleware (Arc<Core>)
@@ -51,7 +51,7 @@
 | `state.rs` | `Core`、`emit()`、操作日志 |
 | `events.rs` | `tokio::sync::broadcast` 总线 |
 | `providers.rs` | 能力注册表与事件匹配规则（API / UI / MCP 共用） |
-| `api.rs` | 103 个 REST 端点、静态资源、SSE、OpenAPI、鉴权中间件 |
+| `api.rs` | 104 个 REST 端点、静态资源、SSE、OpenAPI、鉴权中间件 |
 | `compat.rs` | 71+ 个原始 `/v1/{group}/{action}` 动作映射，CLI 控制动作返回 410 |
 | `mcp.rs` | JSON-RPC 2.0、15 个粗粒度工具、4 个资源 |
 | `webhook.rs` | 订阅规范化、模板渲染、签名、重试、投递台账、重放、统计 |
@@ -62,7 +62,7 @@
 | `deploy.rs` | 32 个部署目标、before/after 命令、幂等跳过 |
 | `certs.rs` | 证书仓库、导入导出、复用、ACME 申请高层入口 |
 | `access.rs` | 凭据、EAB、ACME 账户、连通性测试与脱敏 |
-| `notify.rs` | 5 类通知渠道与签名 |
+| `notify.rs` | 5 类通知渠道：字段表 + 校验 + 发送 + 签名（一份表驱动三处） |
 | `workflow.rs` | 嵌套节点树执行器、分支、节点日志 |
 | `monitor.rs` | HTTPS/SMTPS 探测、链解析、告警抑制、批量导入 |
 | `private_ca.rs` | 三级 CA、SM2 双证书、约束校验 |
@@ -101,8 +101,10 @@
 
 ```
 apply_certificate
-  ├─ 解析 CA / 目录 URL，要求 EAB（Google / SSL.com / custom）
+  ├─ 解析 end_day（复用窗口与有效期都靠它，必须先算）
+  ├─ cert_id > 0 时从该证书继承空字段（domains / ca / algorithm / email / dns_access_id / name）
   ├─ 未强制时查找可复用证书（域名匹配 + 剩余有效期 > end_day）
+  ├─ 解析 CA / 目录 URL，要求 EAB（Google / SSL.com / custom）
   ├─ Acme::new          目录发现、nonce、账户密钥（P-256 / ES256）
   ├─ register           newAccount（强制内嵌 JWK、不带 kid）→ 落库复用 kid
   ├─ ARI                读取 renewalInfo，计算 certID（AKI 与序列号的原始 DER 字节），order 带 replaces
@@ -121,6 +123,8 @@ apply_certificate
 ```
 
 挑战必须分三个阶段，不能一边写一边验：`x.example.com` 与 `*.example.com` 的授权点同名（`_acme-challenge.example.com`）却要求两条不同值的 TXT，逐条「写入 → 验证」会让第二次写入与第一次的验证互相干扰。
+
+`cert_id` 的继承规则是「只补空，不覆盖」：请求里显式给的值永远赢，因此同一张关联证书可以按单次需要改域名或算法，而不影响原证书。**继承必须发生在复用判断之前**——一张仍在有效期内的证书若因没记邮箱而被「校验 email」拦下，关联它就等于没意义；复用既不需要 CA 也不需要联系邮箱，所以顺序是「解析 end_day → 继承 → 复用判断 → 校验 CA → 校验 email → 校验凭据」。
 
 **确认只认解析器答案**，厂商 API 的回显只作为诊断信息。这不是保守，而是实测差异：Cloudflare 的 `POST /dns_records` 约 70ms 就返回，`GET /dns_records` 也能立刻读回该记录，但它的权威服务器要 ~2–4 秒才开始应答这个新名字。把 API 回显当成「已传播」会让 CA 在窗口内去查，得到的是 `NXDOMAIN`（名字还不存在），而不是「没有 TXT」——这正是 `app.iman.us.ci` + `*.app.iman.us.ci` 申请失败的成因。因此：
 
@@ -157,7 +161,32 @@ apply_certificate
 
 `Workflow.content` 是嵌套 JSON 树：`child_node` 表示后继，`condition_nodes` 表示并行分支，`inputs` 把上游节点输出接到下游。执行器 `workflow::execute()` 递归 `run_node()`，按节点类型分派到 `certs::apply_certificate`、`deploy::deploy`、`notify::notify_many`、`private_ca::workflow_issue` 等服务；每个节点写 `NodeRun` 日志，整次运行写 `WorkflowHistory`。结果分支（`execute_result_branch`）根据上游成功/失败选择后继；部署节点通过 `workflow_deploys` 做幂等跳过。
 
-`scheduler::start()` 每 10 秒（可配 `SSLD_TICK_SECONDS`）执行：到期监控探测、计划工作流（`exec_time` 的 day/week/month 匹配）、证书过期扫描、事件与投递日志清理。`POST /api/v1/renew-expiring` 与 MCP `renew_expiring` 复用同一批量续期逻辑。
+`RunCtx.last` 记录**上一个业务节点**的状态，供结果分支与 `notify` 的 `__status__` 使用。早先是 `ctx.status.values().last()`——`HashMap` 的迭代顺序是任意的，等于随机挑一个节点的结果；结构节点（`start` / `end` / `default` / `branch` / `condition`）现在只继承 `last` 而不覆盖它，所以「分支之后的成败判断」不再取决于哈希顺序。
+
+### 调度模型
+
+`ExecTime` 从「`type` + 单个 `week`/`month` 数字」扩成集合语义，同时保留旧字段：
+
+| 字段 | 语义 |
+| --- | --- |
+| `weekdays: [1-7]` | 每周指定几天（1=周一 … 7=周日），空则回落到旧的 `week` |
+| `month_days: [0-31]` | 每月指定几号，`0` = 当月最后一天（按实际月份与闰年算），空则回落到旧的 `month` |
+| `interval_days: N` | 每 N 天，仅 `type=day` 生效 |
+| `anchor: "YYYY-MM-DD"` | 间隔计数的相位锚点，默认 `2024-01-01` |
+
+`interval_days` 必须配一个**稳定锚点**：以「进程启动日」或「上次触发日」为基准，「每 3 天」的相位会随重启漂移，同一份配置在不同机器上落在不同日期。锚点是个常量日期，与启动时刻无关，因此可复现。
+
+回读与匹配共用一套解析：`schedule_matches()` 判断是否该触发，`describe_schedule()` 生成给人看的一句话（`1st, 15th, last day at 04:30 UTC`），`GET /workflows` 的 `schedule` 字段直接用它。两者读同一个 `ExecTime`，不会出现「列表写星期三、实际按星期四跑」。
+
+`scheduler::start()` 每 10 秒（可配 `SSLD_TICK_SECONDS`）执行：到期监控探测、计划工作流（按上述规则匹配）、证书过期扫描、事件与投递日志清理。`POST /api/v1/renew-expiring` 与 MCP `renew_expiring` 复用同一批量续期逻辑。
+
+### 通知渠道：一份字段表
+
+`notify.rs` 的 `KINDS` 表是字段的**唯一**来源，同时驱动三处：`catalog()` 输出到 `/capabilities`（控制台据此生成表单）、`validate()` 在保存时校验、`send()` 取值发送。这样「表单让填 `signing_secret`、代码读 `secret`」这类漂移在结构上不可能发生，`notify::tests::every_channel_ships_a_form_the_console_can_render` 会先失败。
+
+保存即校验：缺必填字段、`method` 不在 `POST/PUT/GET` 内的渠道会被拒绝入库，而不是等到第一次 `notify` 节点执行时才暴露。`******`（脱敏回写值）在校验中被视为「已有值」，否则「编辑一个不相关的字段」会误报密钥缺失。
+
+发送侧修掉了三处签名问题：DingTalk 的签名 URL 原先用字符串拼 `?`/`&`，URL 不带查询串时会拼出 `&timestamp=` 导致签名无效，现改用 `Url::query_pairs_mut()`；Feishu 在没有 `secret` 时不再用空串签名（会被对方拒绝），只在配置了密钥时才带 `timestamp`/`sign`；三者都真正检查响应里的返回码，不再把 `errcode != 0` 当作成功。
 
 ---
 

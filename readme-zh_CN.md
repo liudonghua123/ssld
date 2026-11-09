@@ -8,7 +8,7 @@ ssld 将 TLS 证书的完整生命周期 —— ACME 注册、DNS-01 验证、�
 
 | 指标 | 数值 |
 | --- | --- |
-| REST 端点 | 103（内置 OpenAPI 3.1 索引） |
+| REST 端点 | 104（内置 OpenAPI 3.1 索引） |
 | MCP 高层工具 | 15（JSON-RPC 2.0，streamable HTTP） |
 | 兼容 `/v1/{group}/{action}` 网关动作 | 71 |
 | DNS 服务商 / 主机凭据 / 部署目标 | 24 / 18 / 32 |
@@ -61,6 +61,10 @@ ssld 将 TLS 证书的完整生命周期 —— ACME 注册、DNS-01 验证、�
 
 ![私有 CA](docs/screenshots/privateca.jpg)
 
+**渠道** —— 工作流汇报结果的地方：创建、编辑、启停、测试发送邮件 / Webhook / 钉钉 / 飞书 / 企业微信渠道；每种渠道按字段表渲染自己的表单，每行显示不含密钥的一行摘要：
+
+![渠道](docs/screenshots/channels.jpg)
+
 **API & MCP** —— 完整 REST 端点面、15 个粗粒度 MCP 工具，以及可直接复制的 AI 智能体接入配置：
 
 ![API & MCP](docs/screenshots/api.jpg)
@@ -69,7 +73,7 @@ ssld 将 TLS 证书的完整生命周期 —— ACME 注册、DNS-01 验证、�
 
 ![插件](docs/screenshots/plugins.jpg)
 
-**设置** —— 运行时偏好免重启修改、通知渠道与开放 API 密钥：
+**设置** —— 运行时偏好免重启修改与开放 API 密钥：
 
 ![设置](docs/screenshots/settings.jpg)
 
@@ -104,8 +108,8 @@ ssld 将 TLS 证书的完整生命周期 —— ACME 注册、DNS-01 验证、�
 | 证书仓库 | PEM/DER/PFX/JKS 导入，X.509 解析（SAN、证书链、指纹、算法），证书名称标签，签发预览，仍有效证书复用，过期扫描，ZIP/PEM/DER 导出，经 `openssl`/`keytool` 的 PFX/JKS 外部转换，批量续期 |
 | 部署 | 32 类目标：localhost、SSH/SFTP（私钥或用户名密码）、通用 Webhook、部署插件（stdin/stdout 协议）、宝塔面板、1Panel、SafeLine、LeCDN、腾讯云、阿里云、七牛、百度云、华为云、火山引擎、多吉云、RainYun 等；支持前置/后置命令与目标已持有同证书时的幂等跳过 |
 | 凭据 | DNS 与主机凭据库、EAB 密钥对、ACME 账户管理、列表接口密钥脱敏、连通性测试、远端站点列表、密钥轮换；控制台按服务商声明的字段自动生成表单，并支持保存后原地测试 |
-| 通知 | SMTP 邮件、通用 Webhook、钉钉、飞书（Lark）、企业微信（WeCom）；占位符模板、钉钉/飞书签名鉴权、多账号告警、测试发送 |
-| 工作流 | 嵌套节点树（`child_node` 串接、`condition_nodes` 并行分支）、顺序/并行/条件/结果分支、节点输入输出接线、逐节点运行日志、手动与类 cron 计划执行、一次调用生成证书流水线；控制台可可视化编辑同一棵树 —— 拖动排序、增删节点、检查器改字段、并行分支就地嵌套 |
+| 通知 | 独立的渠道管理：SMTP 邮件、通用 Webhook、钉钉、飞书（Lark）、企业微信（WeCom）。`notify.rs` 里的同一张字段表同时驱动控制台表单、保存时校验与实际发送，三者不可能漂移；渠道可创建、编辑、启停、测试发送（已保存配置或未保存草稿均可），列表展示不含密钥的一行摘要。钉钉签名 URL 在有无查询串两种情况下都拼接正确；飞书只在配置了密钥时才签名；响应按业务返回码判定成败，不再把 HTTP 200 当成功 |
+| 工作流 | 嵌套节点树（`child_node` 串接、`condition_nodes` 并行分支）、顺序/并行/条件/结果分支、节点输入输出接线、逐节点运行日志、手动与类 cron 计划执行、一次调用生成证书流水线；`apply` 节点可直接关联既有证书，继承其域名、CA、算法、邮箱与 DNS 凭据，不必重复录入；`notify` 节点一次路由多个渠道，支持 `__status__`/`__cert_domains__` 等占位符；计划支持每周多天、每月多天（含「最后一天」）以及基于稳定锚点的每 N 天。控制台可可视化编辑同一棵树 —— 拖动排序、增删节点、检查器改字段、并行分支就地嵌套 |
 | 监控 | HTTPS 与 SMTPS 探测、远端证书链解析、过期阈值、异常记录、告警抑制窗口、CSV/JSON 批量导入与模板 |
 | 私有 CA | 三级层级（Root → Intermediate → Leaf）；RSA、ECDSA 与 SM2（SM2 签名/加密双证书经外部 `openssl`，GM/T 0024 布局）；层级约束（root 禁止直签 leaf、leaf 有效期不得超过 intermediate、删除保护） |
 | 插件 | 模块插件（协议 1：`plugin.json`/`metadata.json` 清单扫描、启停、动作分发）与部署插件（stdin/stdout 协议） |
@@ -130,7 +134,7 @@ cargo build --release
 
 ```
   Console   http://0.0.0.0:7979/
-  REST API  http://0.0.0.0:7979/api/v1/health   (103 endpoints)
+  REST API  http://0.0.0.0:7979/api/v1/health   (104 endpoints)
   MCP       http://0.0.0.0:7979/mcp            (15 coarse tools)
   Events    http://0.0.0.0:7979/api/v1/events/stream
   State     data/state.json
@@ -188,7 +192,7 @@ curl -s http://127.0.0.1:7979/mcp -H 'Content-Type: application/json' \
 
 | 文档 | 内容 |
 | --- | --- |
-| [docs/API.md](docs/API.md) | 103 个 REST 端点分组参考、统一响应封装、兼容网关、鉴权 |
+| [docs/API.md](docs/API.md) | 104 个 REST 端点分组参考、统一响应封装、兼容网关、鉴权 |
 | [docs/MCP.md](docs/MCP.md) | 15 个 MCP 高层工具、资源、JSON-RPC 调用示例与接入方式 |
 | [docs/WEBHOOKS.md](docs/WEBHOOKS.md) | 订阅字段、事件与通配符、签名校验、模板、重试、重放与统计 |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 模块地图、数据模型、ACME 流程、工作流与调度、存储与安全边界 |
@@ -208,7 +212,7 @@ curl -s http://127.0.0.1:7979/mcp -H 'Content-Type: application/json' \
 - 端到端冒烟测试 `node tests/smoke.js [port]`：**39 / 39 通过**（在全新空状态与示例配置下运行），覆盖服务与静态资源、私有 CA 三级层级与约束、证书导入与 SAN、ZIP 导出、流水线构建与执行、监控批量导入、网关兼容性、CLI 控制动作返回 `410 Gone`、Webhook 与事件词表、审计与备份恢复、MCP 工具列表及 5 个高层工具。
 - `node tests/verify-dns-acme.mjs [port]`：**28 / 28 通过**。直接打真实 HTTP API，对端是本地 Cloudflare / DNS / ACME 三套 mock；mock 会强制宽松 mock 会掩盖的规则：POST-as-GET 的 payload 必须为空、`newAccount` 必须内嵌 JWK 且不带 `kid`，并且 DNS mock 对新记录**延迟发布**——拿厂商 API 当「已传播」的客户端会让 CA 去校验一个还在 NXDOMAIN 的名字。覆盖 `app.iman.us.ci` → `iman.us.ci` 的 zone 解析、`newOrder` 里的通配符标识符、签发证书带通配符 SAN、跳过已 valid 的 authz、触发挑战前先等到真实解析器答案、记录始终不可解析时拒绝触发挑战、两种结局下都不留 TXT。
 - `node tests/verify-cf-auth.mjs [port]`：**18 / 18 通过**。四种 token 形态——`/user/tokens/verify` 返回 401 但能正常列 zone 的 account-owned token、user-owned token、只读 token、已吊销 token——证明凭据测试是按能力判断而非某个身份端点。
-- `cargo test`：**18 / 18 通过**，含上述 JWS payload 与 header 规则、`every_signed_provider_consumes_exactly_what_it_declares`（凭据表单与适配器漂移即构建失败）、传播确认的解析器判定规则，以及表单里每种算法都能生成 CSR——包括 rcgen 自己做不到的 RSA。
+- `cargo test`：**27 / 27 通过**，含上述 JWS payload 与 header 规则、`every_signed_provider_consumes_exactly_what_it_declares`（凭据表单与适配器漂移即构建失败）、`every_channel_ships_a_form_the_console_can_render`（通知渠道的同一道锁）、传播确认的解析器判定规则、多星期 / 间隔 / 月末的调度规则，以及表单里每种算法都能生成 CSR——包括 rcgen 自己做不到的 RSA。
 - 真实环境验证：在真实 Cloudflare zone 上对 `app.iman.us.ci` + `*.app.iman.us.ci` 完成了一次 Let's Encrypt 签发，证书同时带两个 SAN、链完整、无残留 TXT 记录。
 - Webhook 专项：签名与 `crypto.createHmac` 逐字节比对（VALID）、事件过滤、自定义 header、模板渲染、投递台账、测试发送、重放、统计、SSE 实时广播全部通过。
 

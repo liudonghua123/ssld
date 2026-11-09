@@ -63,7 +63,7 @@ curl -s http://127.0.0.1:7979/mcp -H 'Content-Type: application/json' \
 
 | 工具 | 作用 | 主要参数 |
 | --- | --- | --- |
-| `create_certificate_pipeline` | 声明式创建完整的定时流水线：申请 → 部署 → 通知 | `name`、`domains`（必填）、`ca`、`dns_access_id`、`deploy_target`、`deploy_access_id`、`notify_channel`、`active` |
+| `create_certificate_pipeline` | 声明式创建完整的定时流水线：申请 → 部署 → 通知 | `name`（必填）、`domains` 与 `cert_id` 二选一——给 `cert_id` 时空白字段继承该证书的域名、CA、算法、邮箱与 DNS 凭据；另可传 `ca`、`dns_access_id`、`deploy_target`、`deploy_access_id`、`notify_channel`、`active` |
 | `run_workflow` | 立即执行工作流并返回按节点汇总的运行结果 | `workflow_id`（必填）、`exec_type` |
 | `monitor_domain` | 把域名加入证书监控并设置告警渠道与阈值 | `target`（必填）、`name`、`monitor_type`、`channels`、`advance_day`、`cycle` |
 

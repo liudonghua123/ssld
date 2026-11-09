@@ -59,7 +59,8 @@ fn tool_defs() -> Vec<Value> {
             ("name","string","Workflow name"),("domains","array","Domains"),
             ("ca","string","CA id"),("dns_access_id","integer","DNS credential id"),
             ("deploy_target","string","Deploy target id"),("deploy_access_id","integer","Host credential id"),
-            ("notify_channel","string","Notification channel id or kind"),("active","boolean","Enable scheduling")], &["name","domains"])}),
+            ("notify_channel","string","Notification channel id or kind"),("active","boolean","Enable scheduling"),
+            ("cert_id","integer","Link an existing certificate: empty fields inherit its domains, CA, algorithm, email and DNS credential")], &["name"])}),
         json!({"name":"run_workflow", "description":TOOL_DEFS[6].1, "inputSchema": s(&[
             ("workflow_id","integer","Workflow id"),("exec_type","string","manual or auto")], &["workflow_id"])}),
         json!({"name":"monitor_domain", "description":TOOL_DEFS[7].1, "inputSchema": s(&[
@@ -203,7 +204,7 @@ async fn call_tool(core: &Shared, name: &str, a: Value) -> Result<Value, AppErro
             let domains = av(&a, "domains");
             if domains.is_empty() { return Err(AppError::bad_request("domains is required")); }
             let req = crate::certs::ApplyRequest {
-                name: sv(&a, "name", ""),
+                cert_id: iv(&a, "cert_id", 0), name: sv(&a, "name", ""),
                 domains: domains.clone(), ca: sv(&a, "ca", ""), cadirurl: sv(&a, "cadirurl", ""),
                 email: sv(&a, "email", ""), algorithm: sv(&a, "algorithm", ""),
                 dns_access_id: iv(&a, "dns_access_id", 0), eab_id: iv(&a, "eab_id", 0),
@@ -292,10 +293,15 @@ async fn call_tool(core: &Shared, name: &str, a: Value) -> Result<Value, AppErro
         }
         "create_certificate_pipeline" => {
             let domains = av(&a, "domains");
+            let cert_id = iv(&a, "cert_id", 0);
+            if domains.is_empty() && cert_id == 0 {
+                return Err(crate::error::AppError::bad_request(
+                    "provide `domains` or link an existing certificate with `cert_id`"));
+            }
             let tree = crate::workflow::build_tree(&sv(&a, "name", "Certificate pipeline"), &domains,
                 &sv(&a, "ca", "letsencrypt"), iv(&a, "dns_access_id", 0),
                 &sv(&a, "deploy_target", "localhost"), iv(&a, "deploy_access_id", 0),
-                &sv(&a, "notify_channel", ""));
+                &sv(&a, "notify_channel", ""), iv(&a, "cert_id", 0));
             let w = crate::workflow::create(core, crate::models::WorkflowInput {
                 name: sv(&a, "name", "Certificate pipeline"), content: tree,
                 active: bv(&a, "active", true), exec_type: "auto".into(),

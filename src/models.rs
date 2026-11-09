@@ -79,6 +79,13 @@ pub struct Cert {
     pub signature_algorithm: String,
     pub key_algorithm: String,
     pub serial: String,
+    /// How this certificate was issued. Stored so a workflow can link to an
+    /// existing certificate and inherit its domains, CA and DNS credential
+    /// instead of the operator retyping them for every renewal.
+    pub ca: String,
+    pub email: String,
+    pub algorithm: String,
+    pub dns_access_id: i64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -127,13 +134,27 @@ pub struct NodeInput {
 pub struct ExecTime {
     #[serde(rename = "type")]
     pub period: String, // day | week | month
+    /// Legacy single day-of-month (1-31) and day-of-week (1=Mon … 7=Sun).
+    /// Kept so schedules written by older versions keep firing unchanged.
     pub month: i64,
     pub week: i64,
     pub hour: i64,
     pub minute: i64,
+    /// Specific weekdays, 1=Monday … 7=Sunday. Empty falls back to `week`.
+    pub weekdays: Vec<i64>,
+    /// Specific days of the month, 1-31 plus 0 for "last day".
+    /// Empty falls back to `month`.
+    pub month_days: Vec<i64>,
+    /// Every N days, counted from `anchor` (or 2024-01-01 when unset).
+    /// Only meaningful when `period` is `day`.
+    pub interval_days: i64,
+    pub anchor: String,
 }
 impl Default for ExecTime {
-    fn default() -> Self { Self { period: "day".into(), month: 1, week: 1, hour: 3, minute: 0 } }
+    fn default() -> Self {
+        Self { period: "day".into(), month: 1, week: 1, hour: 3, minute: 0,
+            weekdays: Vec::new(), month_days: Vec::new(), interval_days: 0, anchor: String::new() }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

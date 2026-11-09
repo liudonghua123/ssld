@@ -92,7 +92,7 @@ async fn dispatch(core: &Shared, group: &str, action: &str, p: &Params) -> Resul
                 p.get("domains").map(|v| v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()).unwrap_or_default()
             } else { j(p, "domains").as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default() };
             let out = crate::certs::apply_certificate(core, crate::certs::ApplyRequest {
-                name: s(p, "name"), domains, ca: s(p, "ca"), cadirurl: s(p, "cadirurl"), email: s(p, "email"),
+                cert_id: i(p, "cert_id"), name: s(p, "name"), domains, ca: s(p, "ca"), cadirurl: s(p, "cadirurl"), email: s(p, "email"),
                 algorithm: s(p, "algorithm"), dns_access_id: i(p, "provider_id"),
                 eab_id: i(p, "eabId"), account_id: i(p, "account_id"),
                 end_day: i(p, "end_day"), max_wait: i(p, "max_wait") as u64,

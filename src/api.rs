@@ -37,7 +37,7 @@ pub const ENDPOINTS: &[&str] = &[
     "PUT /api/v1/acme/accounts/{id}", "DELETE /api/v1/acme/accounts/{ids}",
     "GET /api/v1/acme/cas", "GET /api/v1/channels", "POST /api/v1/channels",
     "PUT /api/v1/channels/{id}", "DELETE /api/v1/channels/{ids}",
-    "POST /api/v1/channels/{id}/test",
+    "POST /api/v1/channels/{id}/test", "POST /api/v1/channels/test",
     "GET /api/v1/workflows", "POST /api/v1/workflows", "POST /api/v1/workflows/build",
     "GET /api/v1/workflows/{id}", "PUT /api/v1/workflows/{id}", "DELETE /api/v1/workflows/{ids}",
     "POST /api/v1/workflows/{id}/execute", "POST /api/v1/workflows/{id}/active",
@@ -110,6 +110,7 @@ pub fn router(core: Shared) -> Router {
         .route("/acme/accounts/{id}", put(account_update).delete(account_delete))
         .route("/acme/cas", get(ca_list))
         .route("/channels", get(channels_list).post(channel_create))
+        .route("/channels/test", post(channel_test_draft))
         .route("/channels/{id}", put(channel_update).delete(channel_delete))
         .route("/channels/{id}/test", post(channel_test))
         .route("/workflows", get(workflows_list).post(workflow_create))
@@ -425,11 +426,43 @@ async fn ca_list(State(core): State<Shared>) -> Json<Value> { ok(crate::access::
 
 // --- notification channels -------------------------------------------------
 
-fn channel_from(v: Value) -> Result<ReportChannel> { parse(v) }
+/// Channels were historically posted as `type` while the model calls it `kind`,
+/// which stored an empty kind and a channel that could never send. Accept both
+/// spellings, then reject anything that lacks the fields its kind needs.
+fn channel_from(mut v: Value) -> Result<ReportChannel> {
+    if let Some(obj) = v.as_object_mut() {
+        let kind = obj.get("kind").and_then(|k| k.as_str()).map(str::to_string)
+            .or_else(|| obj.get("type").and_then(|k| k.as_str()).map(str::to_string))
+            .unwrap_or_default();
+        obj.insert("kind".into(), json!(kind));
+        if !obj.contains_key("config") || obj.get("config").map(|c| !c.is_object()).unwrap_or(true) {
+            obj.insert("config".into(), json!({}));
+        }
+    }
+    let ch: ReportChannel = parse(v)?;
+    crate::notify::validate(&ch.kind, &ch.config)?;
+    Ok(ch)
+}
+
+fn channel_enabled(config: &Value) -> bool {
+    match config.get("enabled") {
+        None => true,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => s != "0" && s != "false",
+        Some(Value::Number(n)) => n.as_i64() != Some(0),
+        _ => true,
+    }
+}
+
 async fn channels_list(State(core): State<Shared>) -> Json<Value> {
-    ok(json!({ "list": core.store.snapshot().channels.into_iter().map(|mut c| {
-        c.config = crate::access::mask(&c.config); c
-    }).collect::<Vec<_>>() }))
+    ok(json!({ "list": core.store.snapshot().channels.into_iter().map(|c| json!({
+        "id": c.id, "name": c.name, "kind": c.kind,
+        "kind_name": crate::notify::kind_name(&c.kind),
+        "config": crate::access::mask(&c.config),
+        "summary": crate::notify::summary(&c.kind, &c.config),
+        "enabled": channel_enabled(&c.config),
+        "created_at": c.created_at, "updated_at": c.updated_at,
+    })).collect::<Vec<_>>() }))
 }
 async fn channel_create(State(core): State<Shared>, Json(body): Json<Value>) -> Result<Json<Value>> {
     let ch = core.store.mutate(|db| {
@@ -437,6 +470,7 @@ async fn channel_create(State(core): State<Shared>, Json(body): Json<Value>) -> 
         c.id = crate::store::next_id(db, "channel"); c.created_at = now(); c.updated_at = now();
         db.channels.push(c.clone()); Ok::<_, AppError>(c)
     })??;
+    let _ = core.emit("channel.created", "notify", json!({ "id": ch.id, "kind": ch.kind, "name": ch.name })).await;
     Ok(ok(ch))
 }
 async fn channel_update(State(core): State<Shared>, Path(id): Path<i64>, Json(body): Json<Value>) -> Result<Json<Value>> {
@@ -444,17 +478,29 @@ async fn channel_update(State(core): State<Shared>, Path(id): Path<i64>, Json(bo
         .ok_or_else(|| AppError::not_found("channel not found"))?;
     let mut ch: ReportChannel = parse(body)?;
     ch.config = crate::access::merge_secret(&old.config, &ch.config);
+    if ch.kind.is_empty() { ch.kind = old.kind.clone(); }
+    crate::notify::validate(&ch.kind, &ch.config)?;
     ch.id = id; ch.created_at = old.created_at; ch.updated_at = now();
     let out = ch.clone();
     core.store.mutate(|db| { if let Some(s) = db.channels.iter_mut().find(|c| c.id == id) { *s = ch; } })?;
+    let _ = core.emit("channel.updated", "notify", json!({ "id": id, "kind": out.kind, "name": out.name })).await;
     Ok(ok(out))
 }
 async fn channel_delete(State(core): State<Shared>, Path(ids): Path<String>) -> Result<Json<Value>> {
     let set: Vec<i64> = ids.split(',').filter_map(|s| s.trim().parse().ok()).collect();
     let n = core.store.mutate(|db| { let b = db.channels.len(); db.channels.retain(|c| !set.contains(&c.id)); b - db.channels.len() })?;
+    if n > 0 { let _ = core.emit("channel.deleted", "notify", json!({ "ids": set, "deleted": n })).await; }
     Ok(ok(json!({ "deleted": n })))
 }
 async fn channel_test(State(core): State<Shared>, Path(id): Path<i64>) -> Result<Json<Value>> { Ok(ok(crate::notify::test(&core, id).await?)) }
+/// Send with an unsaved configuration, so the console can prove credentials
+/// before creating the channel.
+async fn channel_test_draft(State(core): State<Shared>, Json(body): Json<Value>) -> Result<Json<Value>> {
+    let kind = body.get("kind").or_else(|| body.get("type")).and_then(|v| v.as_str()).unwrap_or("");
+    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let config = body.get("config").cloned().unwrap_or_else(|| json!({}));
+    Ok(ok(crate::notify::test_draft(&core, kind, name, &config).await?))
+}
 
 // --- workflows -------------------------------------------------------------
 
@@ -493,17 +539,21 @@ async fn runs_delete_path(State(core): State<Shared>, Path(ids): Path<String>) -
 async fn run_log(State(core): State<Shared>, Path(id): Path<String>) -> Result<Json<Value>> { Ok(ok(crate::workflow::exec_log(&core, &id)?)) }
 async fn workflow_build(State(core): State<Shared>, Json(body): Json<Value>) -> Result<Json<Value>> {
     let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("Certificate pipeline").to_string();
+    let cert_id = body.get("cert_id").and_then(|v| v.as_i64()).unwrap_or(0);
     let domains: Vec<String> = body.get("domains").and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
         .or_else(|| body.get("domains").and_then(|v| v.as_str()).map(|s| s.split(',').map(|x| x.trim().to_string()).collect()))
         .unwrap_or_default();
-    if domains.is_empty() { return Err(AppError::bad_request("domains is required")); }
+    // A pipeline built around a stored certificate needs no domains here: the
+    // apply node inherits them when it links the certificate.
+    if domains.is_empty() && cert_id <= 0 { return Err(AppError::bad_request("domains is required")); }
     let tree = crate::workflow::build_tree(&name, &domains,
         body.get("ca").and_then(|v| v.as_str()).unwrap_or("letsencrypt"),
         body.get("dns_access_id").and_then(|v| v.as_i64()).unwrap_or(0),
         body.get("deploy_target").and_then(|v| v.as_str()).unwrap_or("localhost"),
         body.get("deploy_access_id").and_then(|v| v.as_i64()).unwrap_or(0),
-        body.get("notify_channel").and_then(|v| v.as_str()).unwrap_or(""));
+        body.get("notify_channel").and_then(|v| v.as_str()).unwrap_or(""),
+        cert_id);
     let input = WorkflowInput { name, content: tree, active: body.get("active").and_then(|v| v.as_bool()).unwrap_or(true),
         exec_type: "auto".into(), exec_time: None, cron: String::new() };
     Ok(ok(crate::workflow::create(&core, input)?))

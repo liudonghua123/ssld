@@ -20,14 +20,14 @@
   const I18N = {
     en: {
       overview: 'Overview', certificates: 'Certificates', workflows: 'Workflows', monitors: 'Monitors',
-      webhooks: 'Webhooks', events: 'Event stream', credentials: 'Credentials', privateca: 'Private CA',
-      plugins: 'Plugins', api: 'API & MCP', settings: 'Settings',
+      webhooks: 'Webhooks', channels: 'Channels', events: 'Event stream', credentials: 'Credentials',
+      privateca: 'Private CA', plugins: 'Plugins', api: 'API & MCP', settings: 'Settings',
       issue: 'Issue certificate', audit: 'Run audit', refresh: 'Refresh data',
     },
     zh: {
       overview: '总览', certificates: '证书', workflows: '工作流', monitors: '监控',
-      webhooks: 'Webhook', events: '事件流', credentials: '凭据', privateca: '私有 CA',
-      plugins: '插件', api: 'API 与 MCP', settings: '设置',
+      webhooks: 'Webhook', channels: '通知渠道', events: '事件流', credentials: '凭据',
+      privateca: '私有 CA', plugins: '插件', api: 'API 与 MCP', settings: '设置',
       issue: '签发证书', audit: '运行审计', refresh: '刷新数据',
     },
   };
@@ -111,6 +111,9 @@
           const [h, d, s] = await Promise.all([api('/api/v1/webhooks'), api('/api/v1/webhook-deliveries?limit=30'), api('/api/v1/webhooks/stats')]);
           S.hooks = h.list || []; S.deliveries = d.list || []; renderWebhooks(s); break;
         }
+        case 'channels': {
+          const d = await api('/api/v1/channels'); S.channels = d.list || []; renderChannels(); break;
+        }
         case 'events': renderEventViews(); break;
         case 'credentials': {
           const d = await api('/api/v1/accesses'); S.accesses = d.list || []; renderCredentials(); break;
@@ -124,8 +127,8 @@
         }
         case 'api': renderApiView(); break;
         case 'settings': {
-          const [s, c] = await Promise.all([api('/api/v1/settings'), api('/api/v1/channels')]);
-          S.settings = s.settings || {}; S.channels = c.list || []; renderSettings(); break;
+          const s = await api('/api/v1/settings');
+          S.settings = s.settings || {}; renderSettings(); break;
         }
       }
     } catch (e) { toast(`${view}: ${e.message}`, true); }
@@ -288,7 +291,7 @@
   function renderWorkflows() {
     $('#wfCount').textContent = `${S.workflows.length} defined`;
     $('#workflowList').innerHTML = S.workflows.length ? S.workflows.map(w => `<div class="stack-item">
-      <div><h3>${esc(w.name)}</h3><p>${w.node_count} nodes · ${esc(w.exec_type)} · ${w.active ? 'active' : 'paused'} · last: ${esc(w.last_run_status || 'never')}</p></div>
+      <div><h3>${esc(w.name)}</h3><p>${w.node_count} nodes · ${esc(w.exec_type === 'auto' ? (w.schedule || 'scheduled') : 'manual')} · ${w.active ? 'active' : 'paused'} · last: ${esc(w.last_run_status || 'never')}</p></div>
       <div class="item-actions"><button class="mini-button" data-wf-edit="${w.id}">Edit</button><button class="mini-button" data-wf-run="${w.id}">Run</button><button class="mini-button" data-wf-toggle="${w.id}" data-active="${w.active}">${w.active ? 'Pause' : 'Enable'}</button><button class="mini-button" data-wf-delete="${w.id}">Delete</button></div></div>`).join('')
       : '<p class="empty-line">No workflows. Build a pipeline to automate issue, deploy and notify.</p>';
     $('#runList').innerHTML = S.runs.length ? S.runs.map(r => `<div class="stack-item">
@@ -411,6 +414,103 @@
     $('#mcpSnippet').textContent = `// Connect any MCP client to the ssld streamable HTTP endpoint\n{\n  "mcpServers": {\n    "ssld": {\n      "url": "http://${location.host}/mcp",\n      "transport": "streamable-http"\n    }\n  }\n}\n\n// Or call the coarse tools directly\ncurl -X POST http://${location.host}/mcp \\\n  -H 'Content-Type: application/json' \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fleet_overview","arguments":{}}}'\n\n// Subscribe every certificate event\ncurl -X POST http://${location.host}/api/v1/webhooks \\\n  -H 'Content-Type: application/json' \\\n  -d '{"name":"ops","url":"https://ops.example/hook","events":["cert.*"],"secret":"change-me"}'`;
   }
 
+  function renderChannels() {
+    const kinds = S.catalog?.notification_channels || [];
+    const enabled = S.channels.filter(c => c.enabled).length;
+    const cells = [
+      ['Channels', S.channels.length], ['Enabled', enabled],
+      ['Paused', S.channels.length - enabled], ['Kinds available', kinds.length || 5],
+    ];
+    $('#channelStats').innerHTML = cells.map(([l, v]) =>
+      `<div class="stat-cell"><span class="stat-value">${esc(v)}</span><span class="stat-label">${esc(l)}</span></div>`).join('');
+    $('#channelCount').textContent = `${S.channels.length} configured`;
+    const nav = $('#navChannelCount');
+    if (nav) nav.textContent = S.channels.length ? String(S.channels.length) : '';
+    $('#channelList').innerHTML = S.channels.length ? S.channels.map(c => `<div class="stack-item">
+      <div><h3>${esc(c.name)} <span class="pill pill-neutral">${esc(c.kind_name || c.kind)}</span> ${c.enabled ? statePill('success') : '<span class="pill pill-neutral">Paused</span>'}</h3>
+      <p class="mono-ref">${esc(c.summary || '')}</p></div>
+      <div class="item-actions">
+        <button class="mini-button" data-chan-test="${c.id}">Test</button>
+        <button class="mini-button" data-chan-edit="${c.id}">Edit</button>
+        <button class="mini-button" data-chan-toggle="${c.id}" data-enabled="${c.enabled}">${c.enabled ? 'Pause' : 'Enable'}</button>
+        <button class="mini-button" data-chan-delete="${c.id}">Delete</button>
+      </div></div>`).join('')
+      : '<p class="empty-line">No channels yet. Add one so a workflow can report success or failure.</p>';
+  }
+
+  // Fields come from the catalog, so the form, the API and the sender always
+  // agree on what a channel needs.
+  const channelKind = (id) => (S.catalog?.notification_channels || []).find(k => k.id === id);
+  function channelConfigFields(kindId, config) {
+    const kind = channelKind(kindId);
+    const cfg = config || {};
+    if (!kind) return '<p class="field-note span-2">Channel definitions have not loaded yet. Reload the console.</p>';
+    const template = kind.fields.some(f => f.key === 'data');
+    const fields = kind.fields.map(f => {
+      const value = cfg[f.key] !== undefined && cfg[f.key] !== null ? String(cfg[f.key]) : (f.default || '');
+      const hint = f.hint ? `<span class="field-hint">${esc(f.hint)}</span>` : '';
+      const wide = f.input === 'json' || f.input === 'textarea' || ['url', 'webhook', 'data', 'headers'].includes(f.key) ? ' span-2' : '';
+      if (f.input === 'bool') {
+        const on = value === '1' || value === 'true' || value === '******';
+        return `<div class="form-field${wide}"><label class="check-item"><input type="checkbox" data-chan-field="${esc(f.key)}" ${on ? 'checked' : ''}>${esc(f.label)}</label>${hint}</div>`;
+      }
+      if (f.input === 'select') {
+        const opts = (f.options || []).map(o => `<option value="${esc(o)}" ${value === o ? 'selected' : ''}>${esc(o)}</option>`).join('');
+        return `<div class="form-field${wide}"><label>${esc(f.label)}</label><select data-chan-field="${esc(f.key)}">${opts}</select>${hint}</div>`;
+      }
+      if (f.input === 'json' || f.input === 'textarea') {
+        return `<div class="form-field${wide}"><label>${esc(f.label)}</label><textarea data-chan-field="${esc(f.key)}" rows="4">${esc(value)}</textarea>${hint}</div>`;
+      }
+      const type = f.secret ? 'password' : f.input === 'number' ? 'number' : 'text';
+      return `<div class="form-field${wide}"><label>${esc(f.label)}</label><input data-chan-field="${esc(f.key)}" type="${type}" value="${esc(value)}" autocomplete="off">${hint}</div>`;
+    }).join('');
+    return fields + (template
+      ? '<p class="field-note span-2">The body template accepts <span class="mono-ref">__subject__ __body__ __workflow__ __status__ __cert_domains__ __timestamp__</span>.</p>'
+      : '');
+  }
+
+  function collectChannelConfig() {
+    const config = {};
+    $$('#chanFields [data-chan-field]').forEach(el => {
+      config[el.dataset.chanField] = el.type === 'checkbox' ? (el.checked ? '1' : '0') : el.value.trim();
+    });
+    return config;
+  }
+
+  function channelModal(existing) {
+    const kinds = S.catalog?.notification_channels || [];
+    if (!kinds.length) { toast('Channel definitions are still loading', true); return; }
+    const current = existing ? existing.kind : kinds[0].id;
+    const html = `<div class="form-grid">
+      <div class="form-field"><label>Name</label>
+        <input name="name" id="chanName" value="${esc(existing?.name || '')}" placeholder="Ops mail" autocomplete="off"></div>
+      <div class="form-field"><label>Channel</label>
+        <select name="kind" id="chanKind">${kinds.map(k => `<option value="${esc(k.id)}" ${k.id === current ? 'selected' : ''}>${esc(k.name)}</option>`).join('')}</select></div>
+      <div class="span-2"><div class="form-grid" id="chanFields">${channelConfigFields(current, existing?.config)}</div></div>
+    </div>`;
+    openModal(existing ? 'Edit notification channel' : 'New notification channel', html, async (v) => {
+      const kind = $('#chanKind').value;
+      const name = v.name.trim();
+      if (!name) throw new Error('Name is required');
+      const config = collectChannelConfig();
+      const body = { name, kind, config };
+      if (existing) await put(`/api/v1/channels/${existing.id}`, body);
+      else await post('/api/v1/channels', body);
+      toast(`${name} ${existing ? 'updated' : 'created'}`);
+    }, {
+      wide: true, submitLabel: existing ? 'Save channel' : 'Create channel',
+      testLabel: 'Send test',
+      onTest: async () => {
+        const kind = $('#chanKind').value;
+        await post('/api/v1/channels/test', { name: $('#chanName').value.trim() || 'draft', kind, config: collectChannelConfig() });
+        return 'Test message accepted by the channel';
+      },
+    });
+    $('#chanKind').addEventListener('change', (e) => {
+      $('#chanFields').innerHTML = channelConfigFields(e.target.value, existing && existing.kind === e.target.value ? existing.config : {});
+    });
+  }
+
   function renderSettings() {
     const keys = [
       ['theme', 'Theme', 'system, light or dark', ['system', 'light', 'dark']],
@@ -433,11 +533,6 @@
         : `<input data-setting="${k}" value="${esc(val)}" autocomplete="off">`;
       return `<div class="setting-row"><label>${esc(label)}<span class="hint">${esc(hint)}</span></label>${input}</div>`;
     }).join('');
-    $('#channelList').innerHTML = S.channels.length ? S.channels.map(c => `<div class="stack-item"><div>
-      <h3>${esc(c.name)} <span class="pill pill-neutral">${esc(c.type)}</span></h3>
-      <p>${esc(JSON.stringify(c.config || {}))}</p></div>
-      <div class="item-actions"><button class="mini-button" data-chan-test="${c.id}">Test</button><button class="mini-button" data-chan-delete="${c.id}">Delete</button></div></div>`).join('')
-      : '<p class="empty-line">No notification channels. Add SMTP, webhook, DingTalk, Feishu or WeCom.</p>';
   }
 
   // ---- credentials --------------------------------------------------------
@@ -789,13 +884,17 @@
   function nodeSummary(node) {
     const c = node.config || {};
     switch (node.type) {
-      case 'apply': return [c.domains || 'no domains yet', c.ca, c.algorithm].filter(Boolean).join(' · ');
+      case 'apply': return [c.cert_id ? `certificate #${c.cert_id}` : '', c.domains || 'no domains yet', c.ca, c.algorithm].filter(Boolean).join(' · ');
       case 'deploy': return [c.provider || 'no target', c.domain, c.skip ? 'idempotent' : ''].filter(Boolean).join(' · ');
-      case 'notify': return [c.subject, c.provider_id ? `channel ${c.provider_id}` : ''].filter(Boolean).join(' · ') || 'no channel yet';
+      case 'notify': {
+        const ids = Array.isArray(c.channels) ? c.channels : (c.provider_id ? [c.provider_id] : []);
+        const names = ids.map(id => (S.channels || []).find(x => String(x.id) === String(id))?.name || `channel ${id}`);
+        return [c.subject, names.length ? names.join(', ') : 'no channel yet'].filter(Boolean).join(' · ');
+      }
       case 'upload': return c.cert_id ? `certificate ${c.cert_id}` : (c.domains || 'match from vault');
       case 'private_ca': return [c.cn || 'no common name', c.valid_days ? `${c.valid_days}d` : ''].filter(Boolean).join(' · ');
       case 'branch': return `${(node.branches || []).length} parallel branch(es)`;
-      case 'start': return 'entry point, carries the schedule';
+      case 'start': return describeExecTime(execTimeOf());
       case 'end': return 'terminal node';
       default: return humanize(node.type);
     }
@@ -852,13 +951,88 @@
     return items.map(i => `<option value="${esc(i.value)}" ${String(value) === String(i.value) ? 'selected' : ''}>${esc(i.label)}</option>`).join('');
   }
 
+  // ---- schedule -----------------------------------------------------------
+  // Mirrors describe_schedule() in Rust so the inspector can preview the
+  // sentence without a round trip.
+  const WEEKDAY_NAMES = ['', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+  const WEEKDAY_SHORT = ['', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+  const ordinal = (n) => {
+    const suffix = [11, 12, 13].includes(n % 100) ? 'th' : ({ 1: 'st', 2: 'nd', 3: 'rd' }[n % 10] || 'th');
+    return `${n}${suffix}`;
+  };
+
+  function execTimeOf() {
+    const t = E.wf.exec_time || {};
+    return {
+      type: t.type || 'day', hour: Number(t.hour ?? 3), minute: Number(t.minute ?? 0),
+      week: Number(t.week || 1), month: Number(t.month || 1),
+      weekdays: Array.isArray(t.weekdays) ? t.weekdays.map(Number) : [],
+      month_days: Array.isArray(t.month_days) ? t.month_days.map(Number) : [],
+      interval_days: Number(t.interval_days || 0), anchor: t.anchor || '',
+    };
+  }
+  function parseDayList(raw) {
+    const out = [];
+    String(raw || '').split(/[\s,]+/).forEach(tok => {
+      const t = tok.trim().toLowerCase();
+      if (!t) return;
+      if (t === 'last') { if (!out.includes(0)) out.push(0); return; }
+      const n = Number(t);
+      if (Number.isInteger(n) && n >= 1 && n <= 31 && !out.includes(n)) out.push(n);
+    });
+    return out.sort((a, b) => (a === 0 ? 99 : a) - (b === 0 ? 99 : b));
+  }
+  const formatDayList = (days) => (days || []).map(d => (d === 0 ? 'last' : d)).join(', ');
+
+  function describeExecTime(t) {
+    const time = `${String(t.hour).padStart(2, '0')}:${String(t.minute).padStart(2, '0')} UTC`;
+    let days;
+    if (t.type === 'week') {
+      const list = (t.weekdays && t.weekdays.length ? t.weekdays : [t.week]).slice().sort((a, b) => a - b);
+      days = list.map(d => WEEKDAY_NAMES[d] || '').filter(Boolean).join(', ') || 'never';
+    } else if (t.type === 'month') {
+      const list = (t.month_days && t.month_days.length ? t.month_days : [t.month]).slice()
+        .sort((a, b) => (a === 0 ? 99 : a) - (b === 0 ? 99 : b));
+      days = list.map(d => (d === 0 ? 'last day' : ordinal(d))).join(', ') || 'never';
+    } else {
+      days = t.interval_days > 1 ? `every ${t.interval_days} days` : 'every day';
+    }
+    return `${days} at ${time}`;
+  }
+
+  function scheduleFields() {
+    const t = execTimeOf();
+    // The legacy single `week`/`month` value is what an empty list means on
+    // the server, so show it as the current selection instead of a blank.
+    const weekSel = t.weekdays.length ? t.weekdays : [t.week];
+    const monthSel = t.month_days.length ? t.month_days : [t.month];
+    const weekdayPicker = [1, 2, 3, 4, 5, 6, 7].map(d =>
+      `<button type="button" class="day-toggle${weekSel.includes(d) ? ' is-on' : ''}" data-wf-weekday="${d}" aria-pressed="${weekSel.includes(d)}">${WEEKDAY_SHORT[d]}</button>`).join('');
+    return `<div class="form-field"><label>Repeat</label><select data-wf-time="type">
+        ${optionList([{ value: 'day', label: 'Every day / every N days' }, { value: 'week', label: 'On selected weekdays' }, { value: 'month', label: 'On selected days of the month' }], t.type)}</select></div>
+      ${t.type === 'week' ? `<div class="form-field"><label>Weekdays</label><div class="day-picker">${weekdayPicker}</div>
+        <span class="field-hint">Pick one or more days.</span></div>` : ''}
+      ${t.type === 'month' ? `<div class="form-field"><label>Days of the month</label>
+        <input data-wf-monthdays value="${esc(formatDayList(monthSel))}" placeholder="1, 15, last" autocomplete="off">
+        <span class="field-hint">Comma separated 1-31, plus <span class="mono-ref">last</span> for the final day.</span></div>` : ''}
+      ${t.type === 'day' ? `<div class="form-field"><label>Every N days</label>
+        <input data-wf-interval type="number" min="0" max="365" value="${t.interval_days || 0}" placeholder="0">
+        <span class="field-hint">0 or 1 runs daily. Larger values count from the anchor date.</span></div>
+        <div class="form-field"><label>Anchor date</label>
+        <input data-wf-time="anchor" type="date" value="${esc(t.anchor)}">
+        <span class="field-hint">Empty anchors at 2024-01-01, so the phase survives restarts.</span></div>` : ''}
+      <div class="form-field"><label>Hour (UTC)</label><input data-wf-time="hour" type="number" min="0" max="23" value="${t.hour}"></div>
+      <div class="form-field"><label>Minute</label><input data-wf-time="minute" type="number" min="0" max="59" value="${t.minute}"></div>
+      <p class="schedule-summary span-2">Runs <strong>${esc(describeExecTime(t))}</strong></p>
+      <p class="field-note span-2">The scheduler ticks every 10 seconds and fires a workflow once per matching minute.</p>`;
+  }
+
   function inspectorFields(node) {
     const c = node.config || {};
     const dns = (S.accesses || []).filter(a => a.kind === 'dns').map(a => ({ value: a.id, label: `${a.name} · ${a.provider}` }));
     const hosts = (S.accesses || []).filter(a => a.kind === 'host').map(a => ({ value: a.id, label: `${a.name} · ${a.provider}` }));
     const cas = (S.catalog?.certificate_authorities || []).map(a => ({ value: a.id, label: a.name }));
     const targets = (S.catalog?.deploy_targets || []).map(t => ({ value: t.id, label: t.name }));
-    const chans = (S.channels || []).map(x => ({ value: x.id, label: `${x.name} · ${x.type}` }));
     const input = (key, label, opts = {}) => {
       const value = c[key] ?? opts.value ?? '';
       const ctrl = opts.options
@@ -869,20 +1043,29 @@
       return `<div class="form-field ${opts.span ? 'span-2' : ''}"><label>${esc(label)}</label>${ctrl}${opts.hint ? `<span class="field-hint">${esc(opts.hint)}</span>` : ''}</div>`;
     };
     switch (node.type) {
-      case 'start': {
-        const t = E.wf.exec_time || { type: 'day', hour: 3, minute: 0 };
-        return `<div class="form-field"><label>Schedule</label><select data-wf-time="type">
-            ${optionList([{ value: 'day', label: 'Every day' }, { value: 'week', label: 'Every week' }, { value: 'month', label: 'Every month' }], t.type)}</select></div>
-          <div class="form-field"><label>Hour (UTC)</label><input data-wf-time="hour" type="number" min="0" max="23" value="${esc(t.hour)}"></div>
-          <div class="form-field"><label>Minute</label><input data-wf-time="minute" type="number" min="0" max="59" value="${esc(t.minute)}"></div>
-          <p class="field-note span-2">The scheduler ticks every 10 seconds; a workflow runs when the schedule matches.</p>`;
-      }
-      case 'apply':
-        return input('domains', 'Domains', { span: true, hint: 'Comma separated. Wildcards allowed.', placeholder: 'www.example.com,*.example.com' })
+      case 'start': return scheduleFields();
+      case 'apply': {
+        const certs = (S.certs || []).map(c => ({
+          value: c.id,
+          label: `#${c.id} ${c.name || (c.domains || [])[0] || ''} · ${(c.domains || []).join(', ')}`,
+        }));
+        const linkedId = Number(c.cert_id || 0);
+        const linked = linkedId ? (S.certs || []).find(c => c.id === linkedId) : null;
+        const inherit = linked
+          ? `<p class="field-note span-2">Linked to <span class="mono-ref">#${linked.id} ${esc(linked.name || '')}</span>. Domains, CA, key algorithm and DNS credential come from it; anything filled below overrides.</p>`
+          : '';
+        return input('cert_id', 'Certificate source', { span: true,
+            options: [{ value: 0, label: 'Fill in the details below' }, ...certs],
+            hint: 'Link a certificate already in the vault to renew or deploy it without retyping the configuration.' })
+          + inherit
+          + input('domains', 'Domains', { span: true,
+            hint: linked ? `Inherited: ${(linked.domains || []).join(', ')}` : 'Comma separated. Wildcards allowed.',
+            placeholder: 'www.example.com,*.example.com' })
           + input('ca', 'Certificate authority', { options: [{ value: '', label: 'Use the default CA' }, ...cas] })
           + input('provider_id', 'DNS credential', { options: [{ value: 0, label: 'Select a credential' }, ...dns] })
           + input('algorithm', 'Key algorithm', { options: [{ value: '', label: 'Default' }, ...['RSA2048', 'RSA3072', 'RSA4096', 'EC256', 'EC384'].map(a => ({ value: a, label: a }))] })
           + input('email', 'Contact email', { span: true });
+      }
       case 'deploy':
         return input('provider', 'Deploy target', { options: [{ value: '', label: 'Select a target' }, ...targets] })
           + input('provider_id', 'Host credential', { options: [{ value: 0, label: 'None / not required' }, ...hosts] })
@@ -894,10 +1077,18 @@
         return input('cert_id', 'Certificate id', { hint: 'Leave 0 to match from the vault by domain' })
           + input('domains', 'Domains to match', { placeholder: 'www.example.com' })
           + input('end_day', 'Renewal window', { value: 30 });
-      case 'notify':
-        return input('provider_id', 'Channel', { options: [{ value: 0, label: 'Select a channel' }, ...chans] })
-          + input('subject', 'Subject')
-          + input('body', 'Body', { textarea: true, span: true });
+      case 'notify': {
+        const chosen = new Set((Array.isArray(c.channels) ? c.channels : []).map(String));
+        if (c.provider_id) chosen.add(String(c.provider_id));
+        const boxes = (S.channels || []).length
+          ? S.channels.map(ch => `<label class="check-item"><input type="checkbox" data-wf-channel="${ch.id}" ${chosen.has(String(ch.id)) ? 'checked' : ''}>${esc(ch.name)} · ${esc(ch.kind_name || ch.kind)}${ch.enabled === false ? ' (paused)' : ''}</label>`).join('')
+          : '<p class="field-note">No channels yet — create one on the Channels page.</p>';
+        return `<div class="form-field span-2"><label>Channels</label><div class="channel-picker">${boxes}</div>
+            <span class="field-hint">Every selected channel receives the message. A paused channel is skipped.</span></div>`
+          + input('subject', 'Subject', { span: true })
+          + input('body', 'Body', { textarea: true, span: true,
+            hint: 'Placeholders: __workflow__ __status__ __run_id__ __cert_domains__ __cert_end_time__ __timestamp__' });
+      }
       case 'private_ca':
         return input('ca_id', 'Signing CA', { options: [{ value: 0, label: 'Select an authority' }, ...(S.cas || []).map(x => ({ value: x.id, label: `${x.name}${x.is_root ? ' (root)' : ''}` }))] })
           + input('cn', 'Common name')
@@ -927,24 +1118,69 @@
       <p class="field-note">Node id <span class="mono-ref">${esc(node.id)}</span></p>`;
     $('#wfNodeName').addEventListener('input', (e) => { node.name = e.target.value; renderCanvas(); });
     $$('#wfInspector [data-cfg]').forEach(el => {
-      el.addEventListener('input', () => {
+      const commit = () => {
         const key = el.dataset.cfg;
         node.config[key] = el.type === 'number' || el.tagName === 'SELECT' && /^\d+$/.test(el.value)
           ? Number(el.value) : el.value;
-        renderCanvas();
-      });
-      el.addEventListener('change', () => {
-        const key = el.dataset.cfg;
-        node.config[key] = el.tagName === 'SELECT' && /^\d+$/.test(el.value) ? Number(el.value) : el.value;
-        renderCanvas();
-      });
+        // Linking a certificate changes what the rest of the form inherits,
+        // so the inspector itself has to be rebuilt.
+        if (key === 'cert_id' && el.tagName === 'SELECT') renderInspector();
+        else renderCanvas();
+      };
+      el.addEventListener('input', commit);
+      el.addEventListener('change', commit);
     });
+    // Schedule editing. The legacy single day is materialised on first edit so
+    // the picker always reflects exactly what the scheduler will do.
+    const commitTime = (patch, rerender) => {
+      const t = execTimeOf();
+      if (!t.weekdays.length) t.weekdays = [t.week];
+      if (!t.month_days.length) t.month_days = [t.month];
+      E.wf.exec_time = Object.assign(t, patch);
+      // The start card carries the schedule sentence, so it has to re-render
+      // too — otherwise the card keeps advertising the previous schedule.
+      renderCanvas();
+      if (rerender) renderInspector(); else updateScheduleSummary();
+    };
     $$('#wfInspector [data-wf-time]').forEach(el => {
-      el.addEventListener('input', () => {
-        E.wf.exec_time = E.wf.exec_time || { type: 'day', hour: 3, minute: 0 };
-        E.wf.exec_time[el.dataset.wfTime] = el.tagName === 'SELECT' ? el.value : Number(el.value);
+      const commit = () => {
+        const key = el.dataset.wfTime;
+        const value = key === 'type' || key === 'anchor' || el.value === '' ? el.value : Number(el.value);
+        commitTime({ [key]: value }, key === 'type');
+      };
+      el.addEventListener('input', commit);
+      el.addEventListener('change', commit);
+    });
+    $$('#wfInspector [data-wf-weekday]').forEach(el => {
+      el.addEventListener('click', () => {
+        const t = execTimeOf();
+        const set = new Set(t.weekdays.length ? t.weekdays : [t.week]);
+        const d = Number(el.dataset.wfWeekday);
+        if (set.has(d)) set.delete(d); else set.add(d);
+        commitTime({ weekdays: [...set].sort((a, b) => a - b) }, true);
       });
     });
+    $('#wfInspector [data-wf-monthdays]')?.addEventListener('input', (el) => {
+      commitTime({ month_days: parseDayList(el.target.value) }, false);
+    });
+    $('#wfInspector [data-wf-interval]')?.addEventListener('input', (el) => {
+      commitTime({ interval_days: Number(el.target.value) || 0 }, false);
+    });
+    $$('#wfInspector [data-wf-channel]').forEach(el => {
+      el.addEventListener('change', () => {
+        const picked = $$('#wfInspector [data-wf-channel]').filter(x => x.checked).map(x => Number(x.dataset.wfChannel));
+        node.config.channels = picked;
+        // The singular field is the old representation; once a set is chosen
+        // it must not keep pointing at a channel the operator deselected.
+        delete node.config.provider_id;
+        renderCanvas();
+      });
+    });
+  }
+
+  function updateScheduleSummary() {
+    const el = $('#wfInspector .schedule-summary strong');
+    if (el) el.textContent = describeExecTime(execTimeOf());
   }
 
   function renderEditor() {
@@ -966,12 +1202,13 @@
   async function openEditor(wf) {
     E.chains = {};
     try {
-      const [accesses, channels, cas] = await Promise.all([
-        api('/api/v1/accesses'), api('/api/v1/channels'), api('/api/v1/ca'),
+      const [accesses, channels, cas, certs] = await Promise.all([
+        api('/api/v1/accesses'), api('/api/v1/channels'), api('/api/v1/ca'), api('/api/v1/certificates'),
       ]);
       S.accesses = accesses.list || S.accesses;
       S.channels = channels.list || S.channels;
       S.cas = cas.list || S.cas;
+      S.certs = certs.list || S.certs;
     } catch { /* offline: keep whatever is cached */ }
     if (wf) {
       const full = await api(`/api/v1/workflows/${wf.id}`);
@@ -1419,8 +1656,16 @@
         await post(`/api/v1/plugins/${id}/${el.dataset.enabled === 'true' ? 'disable' : 'enable'}`);
         await loadViewData('plugins');
       })) return;
-      if (await act('chan-test', async id => { await post(`/api/v1/channels/${id}/test`); toast('Test notification sent'); })) return;
-      if (await act('chan-delete', async id => { await del(`/api/v1/channels/${id}`); await loadViewData('settings'); })) return;
+      if (await act('chan-test', async id => { await post(`/api/v1/channels/${id}/test`); toast('Test message accepted by the channel'); })) return;
+      if (await act('chan-edit', async id => { channelModal(S.channels.find(c => c.id === Number(id))); })) return;
+      if (await act('chan-toggle', async id => {
+        const c = S.channels.find(x => x.id === Number(id)); if (!c) return;
+        const el = e.target.closest('[data-chan-toggle]');
+        await put(`/api/v1/channels/${id}`, { name: c.name, kind: c.kind,
+          config: { ...c.config, enabled: el.dataset.enabled === 'true' ? '0' : '1' } });
+        await loadViewData('channels');
+      })) return;
+      if (await act('chan-delete', async id => { await del(`/api/v1/channels/${id}`); await loadViewData('channels'); })) return;
     });
 
     $('#themeToggle').addEventListener('click', () => {
@@ -1474,13 +1719,28 @@
     $('#addAccessButton').addEventListener('click', () => accessModal(null));
     $('#newWorkflowButton').addEventListener('click', () => { openEditor(null).catch(e => toast(e.message, true)); });
     wireEditor();
-    $('#buildWorkflowButton').addEventListener('click', () => simpleModal('Build certificate pipeline',
-      [['name', 'Workflow name', { value: 'Certificate pipeline' }], ['domains', 'Domains', { span: true, hint: 'www.lumenlabs.dev, *.lumenlabs.dev' }],
-       ['ca', 'CA', { options: (S.catalog?.certificate_authorities || []).map(p => ({ value: p.id, label: p.name })) }],
-       ['dns_access_id', 'DNS credential id'], ['deploy_target', 'Deploy target', { options: (S.catalog?.deploy_targets || []).map(t => ({ value: t.id, label: t.name })) }],
-       ['deploy_access_id', 'Host credential id']],
-      '/api/v1/workflows/build', v => ({ ...v, active: true,
-        dns_access_id: Number(v.dns_access_id) || 0, deploy_access_id: Number(v.deploy_access_id) || 0 })));
+    $('#buildWorkflowButton').addEventListener('click', async () => {
+      // The quick builder needs live credentials and vault contents, which the
+      // boot refresh does not load.
+      try {
+        const [a, c] = await Promise.all([api('/api/v1/accesses'), api('/api/v1/certificates')]);
+        S.accesses = a.list || S.accesses; S.certs = c.list || S.certs;
+      } catch { /* offline: fall back to whatever is cached */ }
+      const dns = (S.accesses || []).filter(x => x.kind === 'dns').map(x => ({ value: x.id, label: `${x.name} · ${x.provider}` }));
+      const hosts = (S.accesses || []).filter(x => x.kind === 'host').map(x => ({ value: x.id, label: `${x.name} · ${x.provider}` }));
+      const certs = (S.certs || []).map(x => ({ value: x.id, label: `#${x.id} ${x.name || (x.domains || [])[0] || ''} · ${(x.domains || []).slice(0, 2).join(', ')}` }));
+      simpleModal('Build certificate pipeline',
+        [['name', 'Workflow name', { value: 'Certificate pipeline' }],
+         ['cert_id', 'Renew an existing certificate', { options: [{ value: 0, label: 'None — fill in domains and credentials' }, ...certs], hint: 'Inherits domains, CA and DNS credential from the vault' }],
+         ['domains', 'Domains', { span: true, hint: 'Comma separated. Not needed when a certificate is linked.' }],
+         ['ca', 'CA', { options: (S.catalog?.certificate_authorities || []).map(p => ({ value: p.id, label: p.name })) }],
+         ['dns_access_id', 'DNS credential', { options: [{ value: 0, label: 'None' }, ...dns] }],
+         ['deploy_target', 'Deploy target', { options: (S.catalog?.deploy_targets || []).map(t => ({ value: t.id, label: t.name })) }],
+         ['deploy_access_id', 'Host credential', { options: [{ value: 0, label: 'None' }, ...hosts] }],
+         ['notify_channel', 'Notify channel', { options: [{ value: '', label: 'No notification' }, ...(S.catalog?.notification_channels || []).map(c => ({ value: c.id, label: c.name }))] }]],
+        '/api/v1/workflows/build', v => ({ ...v, active: true, cert_id: Number(v.cert_id) || 0,
+          dns_access_id: Number(v.dns_access_id) || 0, deploy_access_id: Number(v.deploy_access_id) || 0 }));
+    });
     $('#newCaButton').addEventListener('click', () => simpleModal('Create CA',
       [['name', 'Name'], ['cn', 'Common name'], ['algorithm', 'Algorithm', { options: ['rsa', 'ecdsa', 'sm2'] }],
        ['valid_days', 'Valid days', { value: '3650' }], ['root_id', 'Parent root id', { value: '0' }],
@@ -1494,10 +1754,7 @@
     });
     $('#scanPluginsButton').addEventListener('click', async () => { await post('/api/v1/plugins/scan'); await loadViewData('plugins'); toast('Plugin directory scanned'); });
     $('#emitTestButton').addEventListener('click', async () => { await post('/api/v1/events/emit', { event: 'webhook.test', payload: { message: 'Console test event' } }); toast('Test event emitted'); });
-    $('#addChannelButton').addEventListener('click', () => simpleModal('Add notification channel',
-      [['name', 'Name'], ['type', 'Channel', { options: (S.catalog?.notification_channels || []).map(c => ({ value: c.id, label: c.name })) }],
-       ['config', 'Config JSON', { type: 'textarea', span: true, hint: '{"url":"...","enabled":"1"}' }]],
-      '/api/v1/channels', v => ({ ...v, config: (() => { try { return JSON.parse(v.config || '{}'); } catch { throw new Error('Config must be valid JSON'); } })() })));
+    $('#addChannelButton').addEventListener('click', () => channelModal(null));
     $('#saveSettingsButton').addEventListener('click', async () => {
       const settings = Object.fromEntries($$('[data-setting]').map(el => [el.dataset.setting, el.value]));
       try { await put('/api/v1/settings', { settings }); toast('Settings saved'); await refresh(true); }
