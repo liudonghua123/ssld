@@ -29,6 +29,10 @@ hmac = "0.12"
 hex = "0.4"
 x509-parser = "0.16"
 rcgen = { version = "0.11", features = ["x509-parser"] }
+# RSA key generation. rcgen/ring can sign with RSA but cannot create a key, and
+# every RSA algorithm in the UI (RSA2048 is the default) needs one. Features are
+# left off so this stays the exact feature set rustls already compiles it with.
+aws-lc-rs = { version = "1.19", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -428,80 +428,68 @@ async fn cf_diagnose(core: &Shared, access: &Access, mode: &str, cause: AppError
 /// UDP port 53 is frequently blocked on the machine running ssld (corporate or
 /// campus networks), and then a plain resolver lookup reports "no answer" even
 /// though the record is live. DoH rides on 443, which almost always works.
-async fn txt_via_doh(core: &Shared, fqdn: &str) -> Option<Vec<String>> {
-    let name = fqdn.trim_end_matches('.');
-    for endpoint in [
-        format!("https://dns.alidns.com/resolve?name={name}&type=TXT"),
-        format!("https://doh.pub/dns-query?name={name}&type=TXT"),
-        format!("https://dns.google/resolve?name={name}&type=TXT"),
-    ] {
-        let resp = match core.http.get(&endpoint)
-            .header("accept", "application/dns-json")
-            .timeout(std::time::Duration::from_secs(6))
-            .send().await { Ok(r) => r, Err(_) => continue };
-        let body: Value = match resp.json().await { Ok(v) => v, Err(_) => continue };
-        // Status 3 is NXDOMAIN: a definite answer, not a failure to ask.
-        if body.get("Status").and_then(|s| s.as_i64()) == Some(3) { return Some(Vec::new()); }
-        let mut out: Vec<String> = Vec::new();
-        if let Some(answers) = body.get("Answer").and_then(|a| a.as_array()) {
-            for a in answers.iter().filter(|a| a.get("type").and_then(|t| t.as_i64()) == Some(16)) {
-                if let Some(data) = a.get("data").and_then(|d| d.as_str()) {
-                    // DoH returns TXT data wrapped in quotes, sometimes split.
-                    let joined: String = data.split("\" \"").collect::<Vec<_>>().join("");
-                    out.push(joined.trim_matches('"').to_string());
-                }
-            }
-        }
-        return Some(out);
-    }
-    None
-}
-
 /// The TXT value a dns-01 challenge requires at this owner name.
 pub fn challenge_txt_value(key_auth: &str) -> String {
     crate::crypto::b64url(&crate::crypto::sha256(key_auth.as_bytes()))
 }
 
-/// Wait until `expected` shows up in the TXT records for `domain`.
+/// Wait until `expected` is served by a resolver for `domain`.
 ///
-/// Tries the provider's own API first when it can answer authoritatively
-/// (Cloudflare publishes records through its API the moment they are written),
-/// then a normal resolver, then DoH. Returns `(confirmed, how)` so the caller
-/// can report which path proved it.
+/// Only a resolver answer counts. The provider's own API is consulted too, but
+/// purely as a diagnostic: Cloudflare accepts a write and returns the record
+/// from `GET /dns_records` in ~70 ms, while its authoritative servers take a
+/// few seconds before they serve the new name. Treating that API echo as
+/// "propagated" is what made a `app.iman.us.ci` + `*.app.iman.us.ci` order
+/// fail with `NXDOMAIN looking up TXT for _acme-challenge.app.iman.us.ci`
+/// while the record was demonstrably present in the zone.
+///
+/// Returns `(confirmed, how)`; `how` explains the last thing that was seen so
+/// the caller can tell "not yet visible" from "written somewhere else".
 pub async fn confirm_txt(core: &Shared, access: &Access, domain: &str, expected: &str,
                          nameservers: &[String], budget: u64) -> (bool, String) {
-    let fqdn = challenge_name(domain);
+    let owner = challenge_name(domain);
     let started = std::time::Instant::now();
     let deadline = budget.max(10);
+    let mut api_seen = false;
+    let mut last: Option<String> = None;
     loop {
-        if access.provider == "cloudflare" {
+        if !api_seen && access.provider == "cloudflare" {
             if let Ok((zone_id, _)) = cf_zone(core, access, &effective_fqdn(domain)).await {
                 if let Ok(v) = cf_request(core, access, reqwest::Method::GET,
-                    &format!("/zones/{zone_id}/dns_records?type=TXT&name={fqdn}&per_page=100"), None).await {
-                    let seen = v.get("result").and_then(|r| r.as_array()).map(|rows| rows.iter()
+                    &format!("/zones/{zone_id}/dns_records?type=TXT&name={owner}&per_page=100"), None).await {
+                    api_seen = v.get("result").and_then(|r| r.as_array()).map(|rows| rows.iter()
                         .any(|r| r.get("content").and_then(|c| c.as_str()) == Some(expected))).unwrap_or(false);
-                    if seen {
-                        return (true, format!("cloudflare api, {}s", started.elapsed().as_secs()));
-                    }
                 }
             }
         }
-        if let Some(values) = txt_values(&fqdn, nameservers).await {
-            if values.iter().any(|v| v == expected) {
-                return (true, format!("resolver, {}s", started.elapsed().as_secs()));
+        if let Some(answer) = txt_lookup_udp(&owner, nameservers).await {
+            last = Some(append(last.take(), format!("udp: {}", answer.describe())));
+            if answer.carries(expected) {
+                return (true, format!("udp, {}s", started.elapsed().as_secs()));
             }
+        } else {
+            last = Some(append(last.take(), "udp: no resolver answered on port 53".into()));
         }
-        // UDP answered but without our value (or did not answer at all): a
-        // cached negative or a blocked resolver both land here, so ask over 443.
-        if let Some(values) = txt_via_doh(core, &fqdn).await {
-            if values.iter().any(|v| v == expected) {
+        if let Some(answer) = txt_lookup_doh(core, &owner).await {
+            last = Some(append(last.take(), format!("doh: {}", answer.describe())));
+            if answer.carries(expected) {
                 return (true, format!("doh, {}s", started.elapsed().as_secs()));
             }
+        } else {
+            last = Some(append(last.take(), "doh: no endpoint answered".into()));
         }
         if started.elapsed().as_secs() >= deadline { break; }
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        // Once the provider API shows the record there is nothing left to wait
+        // for but the publish itself, which is a couple of seconds.
+        tokio::time::sleep(std::time::Duration::from_secs(if api_seen { 1 } else { 2 })).await;
     }
-    (false, format!("not visible after {deadline}s"))
+    let why = if api_seen {
+        "the provider API returns the record, so the write landed, but no resolver serves it"
+    } else {
+        "neither the provider API nor any resolver shows the record"
+    };
+    let detail = last.unwrap_or_else(|| "no resolver answered".into());
+    (false, format!("{detail}; {why}; gave up after {deadline}s"))
 }
 
 /// `present` adds the TXT record, `cleanup` removes it.
@@ -732,8 +720,14 @@ pub async fn test_access(core: &Shared, access: &Access) -> Result<Value> {
         } else {
             let mut seen = false;
             for _ in 0..5 {
-                if let Some(values) = txt_values(&fqdn, &[]).await {
-                    if values.iter().any(|v| v == &expected) { seen = true; break; }
+                if let Some(answer) = txt_lookup_udp(&fqdn, &[]).await {
+                    if answer.carries(&expected) { seen = true; break; }
+                }
+                // Same reason as confirm_txt: a network that blocks port 53
+                // would otherwise report every working credential as "not
+                // visible" while DoH answers fine.
+                if let Some(answer) = txt_lookup_doh(core, &fqdn).await {
+                    if answer.carries(&expected) { seen = true; break; }
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             }
@@ -813,17 +807,18 @@ fn skip_name(msg: &[u8], mut pos: usize) -> usize {
     }
 }
 
-fn parse_txt_answers(msg: &[u8]) -> Vec<String> {
-    if msg.len() < 12 { return Vec::new(); }
+fn parse_txt_reply(msg: &[u8]) -> Option<TxtAnswer> {
+    if msg.len() < 12 { return None; }
+    let rcode = msg[3] & 0x0F;
     let qd = u16::from_be_bytes([msg[4], msg[5]]) as usize;
     let an = u16::from_be_bytes([msg[6], msg[7]]) as usize;
     let mut pos = 12usize;
     for _ in 0..qd {
         pos = skip_name(msg, pos);
-        if pos + 4 > msg.len() { return Vec::new(); }
+        if pos + 4 > msg.len() { return None; }
         pos += 4;
     }
-    let mut out = Vec::new();
+    let mut values = Vec::new();
     for _ in 0..an {
         pos = skip_name(msg, pos);
         if pos + 10 > msg.len() { break; }
@@ -838,19 +833,79 @@ fn parse_txt_answers(msg: &[u8]) -> Vec<String> {
                 let len = msg[p] as usize;
                 p += 1;
                 if p + len > end { break; }
-                out.push(String::from_utf8_lossy(&msg[p..p + len]).to_string());
+                values.push(String::from_utf8_lossy(&msg[p..p + len]).to_string());
                 p += len;
             }
         }
         pos += rdlen;
     }
-    out
+    Some(TxtAnswer { rcode, values })
 }
 
-/// Resolve TXT records for `fqdn` against the configured nameservers.
-/// `None` means no server answered at all (network unavailable); `Some(vec)`
-/// means we got a real answer, possibly an empty one while DNS propagates.
-pub async fn txt_values(fqdn: &str, nameservers: &[String]) -> Option<Vec<String>> {
+/// One resolver's answer to a TXT question.
+///
+/// The three outcomes have to stay apart: NXDOMAIN (the name does not exist
+/// yet), NOERROR without TXT (the name exists, the record has not been added)
+/// and SERVFAIL/REFUSED (this server could not answer at all). Collapsing them
+/// — which an earlier version did by treating every arriving packet as an
+/// answer — turns a blocked resolver into "the record is not there" and stops
+/// the fallback from ever asking a resolver that could have answered.
+#[derive(Debug, Clone, Default)]
+pub struct TxtAnswer {
+    pub rcode: u8,
+    pub values: Vec<String>,
+}
+
+impl TxtAnswer {
+    fn carries(&self, expected: &str) -> bool {
+        self.rcode == 0 && self.values.iter().any(|v| v == expected)
+    }
+
+    /// SERVFAIL and REFUSED are the server declining to answer, not an answer.
+    fn is_answer(&self) -> bool { self.rcode != 2 && self.rcode != 5 }
+
+    fn describe(&self) -> String {
+        match (self.rcode, self.values.len()) {
+            (0, 0) => "NOERROR, no TXT record".into(),
+            (0, n) => format!("{n} TXT value(s), none matching"),
+            (3, _) => "NXDOMAIN".into(),
+            (2, _) => "SERVFAIL".into(),
+            (5, _) => "REFUSED".into(),
+            (rcode, _) => format!("rcode {rcode}"),
+        }
+    }
+}
+
+/// Prefer an answer that contains something, then any real answer, and never a
+/// SERVFAIL when another resolver answered properly.
+fn pick_answer(answers: Vec<Option<TxtAnswer>>) -> Option<TxtAnswer> {
+    let mut fallback: Option<TxtAnswer> = None;
+    for answer in answers.into_iter().flatten().filter(TxtAnswer::is_answer) {
+        if answer.rcode == 0 && !answer.values.is_empty() { return Some(answer); }
+        if fallback.is_none() { fallback = Some(answer); }
+    }
+    fallback
+}
+
+/// Join the observations of one attempt into a single readable line.
+fn append(previous: Option<String>, next: String) -> String {
+    match previous {
+        Some(p) => format!("{p}; {next}"),
+        None => next,
+    }
+}
+
+async fn udp_query(ns: &str, query: &[u8]) -> Option<TxtAnswer> {
+    let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
+    socket.send_to(query, ns).await.ok()?;
+    let mut buf = [0u8; 4096];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(2), socket.recv(&mut buf)).await.ok()?.ok()?;
+    parse_txt_reply(&buf[..n])
+}
+
+/// Ask every configured resolver at once. Sequentially, three blocked
+/// nameservers cost 6s per attempt and the retry loop never gets a second look.
+pub async fn txt_lookup_udp(fqdn: &str, nameservers: &[String]) -> Option<TxtAnswer> {
     let defaults = ["8.8.8.8:53", "1.1.1.1:53", "223.5.5.5:53"];
     let servers: Vec<String> = if nameservers.is_empty() {
         defaults.iter().map(|s| s.to_string()).collect()
@@ -858,21 +913,49 @@ pub async fn txt_values(fqdn: &str, nameservers: &[String]) -> Option<Vec<String
         nameservers.iter().map(|s| normalise_ns(s)).collect()
     };
     let query = build_txt_query(fqdn);
-    let mut answered = false;
-    let mut out = Vec::new();
-    for ns in servers {
-        let socket = match tokio::net::UdpSocket::bind("0.0.0.0:0").await { Ok(s) => s, Err(_) => continue };
-        if socket.send_to(&query, &ns).await.is_err() { continue; }
-        let mut buf = [0u8; 4096];
-        let n = match tokio::time::timeout(std::time::Duration::from_secs(3), socket.recv(&mut buf)).await {
-            Ok(Ok(n)) => n,
-            _ => continue,
-        };
-        answered = true;
-        out.extend(parse_txt_answers(&buf[..n]));
-        if !out.is_empty() { break; }
+    let answers = futures::future::join_all(servers.iter().map(|ns| udp_query(ns, &query))).await;
+    pick_answer(answers)
+}
+
+async fn doh_query(core: &Shared, endpoint: &str) -> Option<TxtAnswer> {
+    let resp = core.http.get(endpoint)
+        .header("accept", "application/dns-json")
+        .timeout(std::time::Duration::from_secs(5))
+        .send().await.ok()?;
+    let body: Value = resp.json().await.ok()?;
+    let rcode = body.get("Status").and_then(|s| s.as_i64()).unwrap_or(2) as u8;
+    let mut values = Vec::new();
+    if let Some(answers) = body.get("Answer").and_then(|a| a.as_array()) {
+        for a in answers.iter().filter(|a| a.get("type").and_then(|t| t.as_i64()) == Some(16)) {
+            if let Some(data) = a.get("data").and_then(|d| d.as_str()) {
+                // DoH returns TXT data wrapped in quotes, sometimes split.
+                let joined: String = data.split("\" \"").collect::<Vec<_>>().join("");
+                values.push(joined.trim_matches('"').to_string());
+            }
+        }
     }
-    if answered { Some(out) } else { None }
+    Some(TxtAnswer { rcode, values })
+}
+
+/// Ask three public DoH endpoints in parallel. UDP 53 is blocked on plenty of
+/// networks, and no single provider is reachable everywhere: in the network
+/// where this bug was reported `dns.google` and `cloudflare-dns.com` both time
+/// out while `doh.pub` answers instantly.
+pub async fn txt_lookup_doh(core: &Shared, fqdn: &str) -> Option<TxtAnswer> {
+    let name = fqdn.trim_end_matches('.');
+    let endpoints = [
+        format!("https://dns.alidns.com/resolve?name={name}&type=TXT"),
+        format!("https://doh.pub/dns-query?name={name}&type=TXT"),
+        format!("https://dns.google/resolve?name={name}&type=TXT"),
+    ];
+    let answers = futures::future::join_all(endpoints.iter().map(|e| doh_query(core, e))).await;
+    pick_answer(answers)
+}
+
+/// TXT values for `fqdn` over UDP. `None` means no server answered at all.
+#[cfg(test)]
+pub async fn txt_values(fqdn: &str, nameservers: &[String]) -> Option<Vec<String>> {
+    txt_lookup_udp(fqdn, nameservers).await.map(|a| a.values)
 }
 
 #[cfg(test)]
@@ -966,5 +1049,61 @@ mod tests {
                 other => panic!("{id} reports an unknown support level: {other}"),
             }
         }
+    }
+
+    /// A DNS reply carrying `values`, with the given header rcode.
+    fn reply(rcode: u8, values: &[&str]) -> Vec<u8> {
+        let mut m = vec![0x12, 0x34];
+        m.extend_from_slice(&(0x8180u16 | rcode as u16).to_be_bytes());
+        m.extend_from_slice(&1u16.to_be_bytes());                          // QDCOUNT
+        m.extend_from_slice(&(values.len() as u16).to_be_bytes());         // ANCOUNT
+        m.extend_from_slice(&[0, 0, 0, 0]);
+        for label in ["_acme-challenge", "app", "iman", "us", "ci"] {
+            m.push(label.len() as u8);
+            m.extend_from_slice(label.as_bytes());
+        }
+        m.push(0);
+        m.extend_from_slice(&16u16.to_be_bytes());                         // TXT
+        m.extend_from_slice(&1u16.to_be_bytes());                          // IN
+        for value in values {
+            m.extend_from_slice(&[0xc0, 0x0c]);                            // name pointer
+            m.extend_from_slice(&16u16.to_be_bytes());
+            m.extend_from_slice(&1u16.to_be_bytes());
+            m.extend_from_slice(&60u32.to_be_bytes());
+            m.extend_from_slice(&((value.len() + 1) as u16).to_be_bytes());
+            m.push(value.len() as u8);
+            m.extend_from_slice(value.as_bytes());
+        }
+        m
+    }
+
+    #[test]
+    fn a_servfail_is_not_an_answer_about_the_record() {
+        // A resolver that cannot answer must not be read as "the record is not
+        // there": that mistake stopped the DoH fallback from being tried and
+        // made a blocked resolver look like a missing record.
+        let servfail = parse_txt_reply(&reply(2, &[])).expect("reply");
+        assert_eq!(servfail.rcode, 2);
+        assert!(!servfail.is_answer());
+        let nxdomain = parse_txt_reply(&reply(3, &[])).expect("reply");
+        let picked = pick_answer(vec![Some(servfail), Some(nxdomain)]).expect("an answer");
+        assert_eq!(picked.rcode, 3, "SERVFAIL must lose against a real answer");
+    }
+
+    #[test]
+    fn only_a_matching_txt_value_confirms() {
+        let answer = parse_txt_reply(&reply(0, &["aaa", "bbb"])).expect("reply");
+        assert!(answer.carries("bbb"));
+        assert!(!answer.carries("ccc"));
+        // NXDOMAIN and NOERROR-without-TXT both mean "not published yet".
+        assert!(!parse_txt_reply(&reply(3, &[])).expect("reply").carries("bbb"));
+        assert!(!parse_txt_reply(&reply(0, &[])).expect("reply").carries("bbb"));
+    }
+
+    #[test]
+    fn an_answer_with_values_beats_a_bare_noerror() {
+        let empty = parse_txt_reply(&reply(0, &[])).expect("reply");
+        let full = parse_txt_reply(&reply(0, &["v"])).expect("reply");
+        assert!(pick_answer(vec![Some(empty), Some(full)]).expect("answer").carries("v"));
     }
 }

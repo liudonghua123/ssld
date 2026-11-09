@@ -118,6 +118,10 @@ pub struct ApplyRequest {
     pub certificate_timeout: u64,
     pub ari_enabled: bool,
     pub skip_check: bool,
+    /// Resolvers to ask before triggering the CA. Empty means the server-wide
+    /// `acme.nameservers` setting. A single order can be pinned to the
+    /// authoritative nameservers of the zone it targets this way.
+    pub nameservers: Vec<String>,
     pub force: bool,
     pub workflow_id: i64,
     pub history_id: String,
@@ -149,7 +153,10 @@ pub async fn apply_certificate(core: &Shared, req: ApplyRequest) -> Result<Apply
         core.setting("renew_before_days").and_then(|v| v.parse().ok()).unwrap_or(30)
     };
     let ca = if req.ca.is_empty() { core.setting("default_ca").unwrap_or_else(|| "letsencrypt".into()) } else { req.ca.clone() };
-    let algorithm = if req.algorithm.is_empty() { core.setting("default_algorithm").unwrap_or_else(|| "RSA2048".into()) } else { req.algorithm.clone() };
+    let algorithm = if req.algorithm.trim().is_empty() {
+        core.setting("default_algorithm").unwrap_or_else(|| "RSA2048".into())
+    } else { req.algorithm.clone() };
+    let algorithm = crypto::normalise_algorithm(&algorithm)?;
     let cadirurl = if !req.cadirurl.is_empty() { req.cadirurl.clone() }
         else if ca == "custom" { return Err(AppError::bad_request("custom CA requires cadirurl")) }
         else if let Some(v) = db.settings.get("ca_directory_override") { v.clone() }
@@ -182,12 +189,17 @@ pub async fn apply_certificate(core: &Shared, req: ApplyRequest) -> Result<Apply
     }
     drop(db);
 
+    let nameservers = if req.nameservers.is_empty() {
+        core.config.acme.nameservers.clone()
+    } else {
+        req.nameservers.clone()
+    };
     let issue_req = IssueRequest {
         domains: req.domains.clone(), ca: ca.clone(), cadirurl, email, algorithm,
         dns_access, eab, account, max_wait: req.max_wait.max(1),
         certificate_timeout: req.certificate_timeout.max(10),
         ari_enabled: req.ari_enabled || core.config.acme.ari_enabled,
-        replaces_cert_id: None, nameservers: core.config.acme.nameservers.clone(),
+        replaces_cert_id: None, nameservers,
         skip_check: req.skip_check || core.config.acme.skip_dns_check,
     };
     let outcome: std::result::Result<IssueResult, AppError> = acme::issue(core, issue_req).await;

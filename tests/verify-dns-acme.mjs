@@ -13,6 +13,7 @@
 //
 // Usage: node tests/verify-dns-acme.mjs [baseUrl]
 import http from 'node:http';
+import dgram from 'node:dgram';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -82,7 +83,10 @@ function startCfMock() {
       }
       if (req.method === 'POST') {
         const body = JSON.parse((await readBody(req)) || '{}');
-        const record = { id: `rec-${state.records.length + 1}`, zone, type: body.type, name: body.name, content: body.content };
+        // `createdAt` lets the DNS mock below reproduce the real gap between
+        // "the API accepted the write" and "the authoritative servers serve it".
+        const record = { id: `rec-${state.records.length + 1}`, zone, type: body.type,
+          name: body.name, content: body.content, createdAt: Date.now() };
         state.records.push(record);
         return json(res, 200, { success: true, result: record });
       }
@@ -105,6 +109,62 @@ function startCfMock() {
   return { server, state };
 }
 
+// ------------------------------------------------------------------ DNS mock
+// An authoritative resolver in front of the Cloudflare mock, with a deliberate
+// publish delay. Cloudflare returns a freshly written record from its API in
+// ~70 ms while the name takes a few seconds to be served by its nameservers, so
+// a client that "confirms" against the API asks the CA to validate a name that
+// still answers NXDOMAIN. That is the reported bug, and this mock is what makes
+// it reproducible without a real zone.
+function questionName(msg) {
+  const labels = [];
+  let pos = 12;
+  while (pos < msg.length && msg[pos] !== 0) {
+    const len = msg[pos];
+    labels.push(msg.subarray(pos + 1, pos + 1 + len).toString('utf8'));
+    pos += len + 1;
+  }
+  return labels.join('.');
+}
+
+function dnsReply(query, { rcode = 0, values = [] }) {
+  const header = Buffer.alloc(12);
+  query.copy(header, 0, 0, 2);
+  header.writeUInt16BE(0x8180 | rcode, 2);
+  header.writeUInt16BE(1, 4);
+  header.writeUInt16BE(values.length, 6);
+  const answers = values.map((value) => {
+    const txt = Buffer.concat([Buffer.from([value.length]), Buffer.from(value)]);
+    const rr = Buffer.alloc(12);
+    rr.writeUInt16BE(0xc00c, 0);
+    rr.writeUInt16BE(16, 2);
+    rr.writeUInt16BE(1, 4);
+    rr.writeUInt32BE(60, 6);
+    rr.writeUInt16BE(txt.length, 10);
+    return Buffer.concat([rr, txt]);
+  });
+  return Buffer.concat([header, query.subarray(12), ...answers]);
+}
+
+function startDnsMock(records) {
+  const state = { delayMs: 0, locked: false, queries: [] };
+  const server = dgram.createSocket('udp4');
+  server.on('message', (msg, rinfo) => {
+    const name = questionName(msg);
+    state.queries.push({ name, at: Date.now() });
+    const send = (opts) => server.send(dnsReply(msg, opts), rinfo.port, rinfo.address);
+    if (state.locked) return send({ rcode: 3 });
+    const now = Date.now();
+    const values = records()
+      .filter((r) => r.type === 'TXT' && r.name === name && now - r.createdAt >= state.delayMs)
+      .map((r) => r.content);
+    // Until the delay has elapsed the name genuinely does not exist yet: that is
+    // why the CA answers "NXDOMAIN looking up TXT" rather than "no TXT record".
+    send(values.length ? { values } : { rcode: 3 });
+  });
+  return { server, state };
+}
+
 // ---------------------------------------------------------------------- ACME
 function startAcmeMock({ caCert, caKey, workDir }) {
   let nonceSeq = 0;
@@ -113,6 +173,7 @@ function startAcmeMock({ caCert, caKey, workDir }) {
   const orders = new Map();
   const seenOrders = [];
   const seenAccountCalls = [];
+  const counters = { challengeTriggers: 0 };
   let certPem = '';
 
   const base = () => `http://127.0.0.1:${server.address().port}`;
@@ -201,6 +262,7 @@ function startAcmeMock({ caCert, caKey, workDir }) {
         // An empty payload is POST-as-GET; anything else triggers validation.
         const payload = jwsPayload(JSON.parse(body || '{}'));
         if (payload === null) {
+          counters.challengeTriggers++;
           a.status = a.mode === 'failing' ? 'invalid' : 'valid';
         }
       }
@@ -237,7 +299,7 @@ function startAcmeMock({ caCert, caKey, workDir }) {
     return json(res, 404, { type: 'urn:ietf:params:acme:error:malformed', detail: `mock acme: no route ${p}` });
   });
 
-  return { server, seenOrders, seenAccountCalls };
+  return { server, seenOrders, seenAccountCalls, counters };
 }
 
 // ---------------------------------------------------------------------- HTTP
@@ -263,12 +325,14 @@ execFileSync(OPENSSL, ['req', '-x509', '-newkey', 'rsa:2048', '-nodes',
 
 const cf = startCfMock();
 const acme = startAcmeMock({ caCert, caKey, workDir });
+const dnssrv = startDnsMock(() => cf.state.records);
 const cfPort = await listen(cf.server);
 const acmePort = await listen(acme.server);
+const dnsPort = await new Promise((resolve) => dnssrv.server.bind(0, '127.0.0.1', () => resolve(dnssrv.server.address().port)));
 const cfEndpoint = `http://127.0.0.1:${cfPort}`;
 const acmeDir = `http://127.0.0.1:${acmePort}/`;
 
-console.log(`\nmock cloudflare ${cfEndpoint}\nmock acme       ${acmeDir}\nssld            ${BASE}\n`);
+console.log(`\nmock cloudflare ${cfEndpoint}\nmock acme       ${acmeDir}\nmock dns        udp/127.0.0.1:${dnsPort}\nssld            ${BASE}\n`);
 
 try {
   // --- credential -----------------------------------------------------------
@@ -350,10 +414,62 @@ try {
     acme.seenAccountCalls.length >= 3 && acme.seenAccountCalls.every((c) => c.jwk && !c.kid),
     JSON.stringify(acme.seenAccountCalls));
 
+  // --- the record has to be resolvable, not merely present in the API ------
+  // Reported failure: an `app` + `*.app` order died with
+  //   DNS problem: NXDOMAIN looking up TXT for _acme-challenge.app.iman.us.ci
+  // while the record was in the zone and its value matched. Cloudflare's API
+  // echoes the write immediately; its nameservers need a few seconds. So the
+  // check has to consult a resolver and has to be able to stop the issuance.
+  dnssrv.state.delayMs = 2000;
+  const queriesBefore = dnssrv.state.queries.length;
+  const triggersBefore = acme.counters.challengeTriggers;
+  const waited = await req('POST', '/api/v1/certificates/apply', {
+    name: 'waits-for-dns', domains: ['app.iman.us.ci', '*.app.iman.us.ci'],
+    ca: 'letsencrypt', cadirurl: acmeDir, email: 'ops@example.test', algorithm: 'EC256',
+    dns_access_id: credId, nameservers: [`127.0.0.1:${dnsPort}`], force: true,
+    max_wait: 30, certificate_timeout: 20,
+  });
+  check('issuance waits for the record to become resolvable', waited.code === 0,
+    `${waited.code} ${waited.message}`);
+  const events = (await req('GET', '/api/v1/events?limit=200')).data?.list || [];
+  const wildcardCheck = events.find((e) => e.event === 'dns.propagated'
+    && e.payload?.domain === '*.app.iman.us.ci' && e.payload?.confirmed === true);
+  check('propagation is proven by a resolver, not by the provider API',
+    String(wildcardCheck?.payload?.via || '').startsWith('udp'), JSON.stringify(wildcardCheck?.payload));
+  check('the resolver was polled before the name existed',
+    dnssrv.state.queries.length - queriesBefore >= 2,
+    `${dnssrv.state.queries.length - queriesBefore} queries`);
+  check('both challenges were triggered only after confirmation',
+    acme.counters.challengeTriggers - triggersBefore === 2,
+    `${acme.counters.challengeTriggers - triggersBefore} triggers`);
+
+  // A record the provider accepts but never publishes must stop the order
+  // *before* the CA is asked, instead of spending a failed validation and
+  // reporting the CA's "NXDOMAIN" as if it were the operator's fault.
+  dnssrv.state.delayMs = 0;
+  dnssrv.state.locked = true;
+  const stuckTriggers = acme.counters.challengeTriggers;
+  const stuck = await req('POST', '/api/v1/certificates/apply', {
+    name: 'never-published', domains: ['blocked.example.test'],
+    ca: 'letsencrypt', cadirurl: acmeDir, email: 'ops@example.test', algorithm: 'EC256',
+    dns_access_id: credId, nameservers: [`127.0.0.1:${dnsPort}`], force: true,
+    max_wait: 12, certificate_timeout: 20,
+  });
+  check('an unresolvable TXT record fails the issuance', stuck.code !== 0, String(stuck.code));
+  check('the error says the record is not resolvable',
+    /not resolvable/.test(String(stuck.message || '')), String(stuck.message).slice(0, 200));
+  check('the CA was never asked to validate that name',
+    acme.counters.challengeTriggers === stuckTriggers,
+    `${acme.counters.challengeTriggers - stuckTriggers} triggers`);
+  check('the unpublished record was cleaned up',
+    cf.state.records.length === 0, JSON.stringify(cf.state.records));
+  dnssrv.state.locked = false;
+
   await req('DELETE', `/api/v1/accesses/${credId}`);
 } finally {
   cf.server.close();
   acme.server.close();
+  dnssrv.server.close();
   fs.rmSync(workDir, { recursive: true, force: true });
 }
 

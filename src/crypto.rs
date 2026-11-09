@@ -187,12 +187,67 @@ pub fn validate_pair(cert_pem: &str, key_pem: &str) -> Result<()> {
     Ok(())
 }
 
+/// Canonical spelling for a key algorithm. Rejecting an unknown value here
+/// means it fails before any DNS record is written, instead of at the CSR step
+/// after the CA has already validated the domain.
+pub fn normalise_algorithm(name: &str) -> Result<String> {
+    let canonical = match name.trim().to_ascii_uppercase().as_str() {
+        "" | "RSA" | "RSA2048" => "RSA2048",
+        "RSA3072" => "RSA3072",
+        "RSA4096" => "RSA4096",
+        "RSA8192" => "RSA8192",
+        "EC256" | "P256" | "ECDSA" => "EC256",
+        "EC384" | "P384" => "EC384",
+        other => return Err(AppError::bad_request(format!(
+            "unknown key algorithm {other}; use RSA2048, RSA3072, RSA4096, RSA8192, EC256 or EC384"))),
+    };
+    Ok(canonical.to_string())
+}
+
 fn signature_algorithm_for(name: &str) -> &'static rcgen::SignatureAlgorithm {
     match name {
         "RSA2048" | "RSA3072" | "RSA4096" | "RSA8192" | "rsa" => &rcgen::PKCS_RSA_SHA256,
         "EC384" | "ec384" => &rcgen::PKCS_ECDSA_P384_SHA384,
         _ => &rcgen::PKCS_ECDSA_P256_SHA256,
     }
+}
+
+/// rcgen 0.11 generates EC and Ed25519 keys but not RSA: it delegates to
+/// *ring*, which has no RSA key generation at all. Every RSA choice — including
+/// the `RSA2048` default — therefore failed with "key generation: There is no
+/// support for generating keys for the given algorithm", and it failed at the
+/// very end of an issuance, after the DNS challenges had already been solved and
+/// the CA had validated them.
+///
+/// aws-lc-rs can generate RSA keys and is already in the tree through rustls,
+/// so the key is made there and handed to rcgen as a PKCS#8 document. rcgen
+/// signs with it through ring's RSA implementation, which does support signing.
+fn rsa_key_pair(algorithm: &str) -> Result<Option<rcgen::KeyPair>> {
+    use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der};
+    use aws_lc_rs::rsa::KeySize;
+
+    let size = match algorithm {
+        "RSA2048" | "rsa2048" | "rsa" => KeySize::Rsa2048,
+        "RSA3072" | "rsa3072" => KeySize::Rsa3072,
+        "RSA4096" | "rsa4096" => KeySize::Rsa4096,
+        "RSA8192" | "rsa8192" => KeySize::Rsa8192,
+        _ => return Ok(None),
+    };
+    let key = aws_lc_rs::rsa::KeyPair::generate(size)
+        .map_err(|_| AppError::internal("RSA key generation failed"))?;
+    let der = AsDer::<Pkcs8V1Der>::as_der(&key)
+        .map_err(|_| AppError::internal("RSA key export failed"))?;
+    let pair = rcgen::KeyPair::from_der_and_sign_algo(der.as_ref(), &rcgen::PKCS_RSA_SHA256)
+        .map_err(|e| AppError::internal(format!("RSA key: {e}")))?;
+    Ok(Some(pair))
+}
+
+/// Attach the private key to the params. rcgen generates EC/Ed25519 itself; RSA
+/// comes pre-made from `rsa_key_pair`.
+fn attach_key(params: &mut CertificateParams, algorithm: &str) -> Result<()> {
+    params.alg = signature_algorithm_for(algorithm);
+    if let Some(pair) = rsa_key_pair(algorithm)? { params.key_pair = Some(pair); }
+    Ok(())
 }
 
 fn validity(params: &mut CertificateParams, days: i64) {
@@ -209,9 +264,7 @@ pub fn generate_csr(domains: &[String], algorithm: &str) -> Result<(String, Stri
     let mut params = CertificateParams::new(domains.to_vec());
     params.distinguished_name = DistinguishedName::new();
     params.distinguished_name.push(DnType::CommonName, &domains[0]);
-    params.alg = signature_algorithm_for(algorithm);
-    // RSA key sizes are selected through the algorithm's defaults; rcgen picks
-    // 2048 bits. Larger sizes are honoured for the private CA path below.
+    attach_key(&mut params, algorithm)?;
     let cert = RcCert::from_params(params)
         .map_err(|e| AppError::internal(format!("key generation: {e}")))?;
     let csr = cert.serialize_request_pem()
@@ -228,7 +281,7 @@ pub fn create_ca(name: &str, cn: &str, o: &str, c: &str, algorithm: &str, days: 
     params.distinguished_name.push(DnType::OrganizationName, o);
     params.distinguished_name.push(DnType::CountryName, c);
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    params.alg = signature_algorithm_for(algorithm);
+    attach_key(&mut params, algorithm)?;
     validity(&mut params, days);
     let cert = RcCert::from_params(params)
         .map_err(|e| AppError::internal(format!("CA key: {e}")))?;
@@ -279,7 +332,7 @@ pub fn issue_leaf(parent: &CaMaterial, cn: &str, san: &Value, algorithm: &str, d
     let mut params = CertificateParams::new(names);
     params.distinguished_name = DistinguishedName::new();
     params.distinguished_name.push(DnType::CommonName, cn);
-    params.alg = signature_algorithm_for(algorithm);
+    attach_key(&mut params, algorithm)?;
     validity(&mut params, days);
     let cert = RcCert::from_params(params)
         .map_err(|e| AppError::internal(format!("leaf key: {e}")))?;
@@ -509,5 +562,52 @@ mod jws_tests {
         let head = decode(kid_call["protected"].as_str().unwrap());
         assert_eq!(head["kid"], "https://ca.example/acct/1");
         assert!(head.get("jwk").is_none(), "an account request must not embed a JWK");
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    #[test]
+    fn every_algorithm_the_form_offers_can_produce_a_csr() {
+        // rcgen cannot generate RSA keys, so `RSA2048` — the default — used to
+        // fail with "There is no support for generating keys for the given
+        // algorithm" at the very end of an issuance. Parse the produced key back
+        // to prove it is the type that was asked for.
+        let domains = vec!["app.example.test".to_string(), "*.app.example.test".to_string()];
+        for (algorithm, expected) in [
+            ("RSA2048", &rcgen::PKCS_RSA_SHA256),
+            ("RSA4096", &rcgen::PKCS_RSA_SHA256),
+            ("EC256", &rcgen::PKCS_ECDSA_P256_SHA256),
+            ("EC384", &rcgen::PKCS_ECDSA_P384_SHA384),
+        ] {
+            let (csr, key) = generate_csr(&domains, algorithm).unwrap_or_else(|e| panic!("{algorithm}: {e}"));
+            assert!(csr.contains("BEGIN CERTIFICATE REQUEST"), "{algorithm} produced no CSR");
+            let pair = KeyPair::from_pem(&key).unwrap_or_else(|e| panic!("{algorithm} key: {e}"));
+            assert_eq!(pair.algorithm(), expected, "{algorithm} produced the wrong key type");
+        }
+    }
+
+    #[test]
+    fn the_csr_carries_every_requested_name() {
+        let domains = vec!["app.example.test".to_string(), "*.app.example.test".to_string()];
+        let (csr, _) = generate_csr(&domains, "RSA2048").expect("csr");
+        // The wildcard must survive as a SAN; dropping it is what let a
+        // `*.app` order look identical to a `app` order.
+        let der = pem_to_der(&csr, Some("CERTIFICATE REQUEST")).expect("der");
+        let wildcard = b"*.app.example.test";
+        assert!(der.windows(b"app.example.test".len()).any(|w| w == b"app.example.test"),
+            "base name missing from the CSR");
+        assert!(der.windows(wildcard.len()).any(|w| w == wildcard),
+            "wildcard SAN missing from the CSR");
+    }
+
+    #[test]
+    fn an_unknown_algorithm_is_rejected_before_anything_is_generated() {
+        assert_eq!(normalise_algorithm("").unwrap(), "RSA2048");
+        assert_eq!(normalise_algorithm("rsa").unwrap(), "RSA2048");
+        assert_eq!(normalise_algorithm("ec384").unwrap(), "EC384");
+        assert!(normalise_algorithm("ECDSA_P521").is_err());
     }
 }

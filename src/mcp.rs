@@ -211,7 +211,7 @@ async fn call_tool(core: &Shared, name: &str, a: Value) -> Result<Value, AppErro
                 max_wait: iv(&a, "max_wait", 120) as u64,
                 certificate_timeout: iv(&a, "certificate_timeout", 60) as u64,
                 ari_enabled: bv(&a, "ari_enabled", true), skip_check: bv(&a, "skip_check", false),
-                force: bv(&a, "force", false), workflow_id: 0, history_id: String::new(),
+                nameservers: Vec::new(), force: bv(&a, "force", false), workflow_id: 0, history_id: String::new(),
             };
             let outcome = crate::certs::apply_certificate(core, req).await?;
             let mut deployments = Vec::new();

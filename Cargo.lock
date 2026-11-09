@@ -1759,6 +1759,7 @@ checksum = "6e63cff320ae2c57904679ba7cb63280a3dc4613885beafb148ee7bf9aa9042d"
 name = "ssld"
 version = "1.0.0"
 dependencies = [
+ "aws-lc-rs",
  "axum",
  "axum-server",
  "base64 0.22.1",

@@ -395,6 +395,10 @@ async fn issue_flow(core: &Shared, mut req: IssueRequest, cleanup_targets: &mut 
     }
 
     // Phase 1b: prove every value is readable before a CA is asked to look.
+    // This check has to be able to stop the issuance: asking the CA while the
+    // name is still NXDOMAIN burns a failed validation, hides the real reason
+    // behind "DNS problem: NXDOMAIN", and — with `app` + `*.app` orders — the
+    // two owner names are the same record, so a stale answer is easy to get.
     if !req.skip_check {
         let budget = if req.max_wait < 10 { 30 } else { req.max_wait.min(300) };
         for p in &pending {
@@ -403,6 +407,17 @@ async fn issue_flow(core: &Shared, mut req: IssueRequest, cleanup_targets: &mut 
             let _ = core.emit("dns.propagated", "acme", json!({
                 "fqdn": p.owner, "domain": p.full_domain, "confirmed": confirmed, "via": how
             })).await;
+            if !confirmed {
+                let _ = core.emit("dns.not_propagated", "acme", json!({
+                    "fqdn": p.owner, "domain": p.full_domain, "expected": p.expected, "detail": how,
+                })).await;
+                return Err(AppError::bad_gateway(format!(
+                    "not asking the CA to validate {}: its TXT record at {} is not resolvable ({how}). \
+                     The record was written and will be removed. Check that the zone is served by the \
+                     provider's nameservers, or point `nameservers` at a resolver that can see it; set \
+                     `skip_check` only if the value is published by some other means.",
+                    p.full_domain, p.owner)));
+            }
         }
     } else {
         acme.wait(req.max_wait.min(5)).await;

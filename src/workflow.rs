@@ -262,7 +262,7 @@ async fn run_node(core: &Shared, node: &WorkflowNode, ctx: &mut RunCtx) -> Resul
                 certificate_timeout: cfg_i64(&node, "certificate_timeout", 60) as u64,
                 ari_enabled: cfg(&node, "ari_enabled").as_bool().unwrap_or(false),
                 skip_check: cfg(&node, "skip_check").as_bool().unwrap_or(false),
-                force: cfg(&node, "force").as_bool().unwrap_or(false),
+                nameservers: Vec::new(), force: cfg(&node, "force").as_bool().unwrap_or(false),
                 workflow_id: ctx.history.workflow_id, history_id: ctx.history.id.clone(),
             };
             match crate::certs::apply_certificate(core, req).await {

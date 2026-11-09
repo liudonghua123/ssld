@@ -98,7 +98,7 @@ async fn dispatch(core: &Shared, group: &str, action: &str, p: &Params) -> Resul
                 end_day: i(p, "end_day"), max_wait: i(p, "max_wait") as u64,
                 certificate_timeout: i(p, "certificate_timeout") as u64,
                 ari_enabled: b(p, "ari_enabled", false), skip_check: b(p, "skip_check", false),
-                force: b(p, "force", false), workflow_id: i(p, "workflow_id"), history_id: s(p, "history_id"),
+                nameservers: Vec::new(), force: b(p, "force", false), workflow_id: i(p, "workflow_id"), history_id: s(p, "history_id"),
             }).await?;
             Ok(json!({ "cert_id": out.cert.id, "reused": out.reused }))
         }

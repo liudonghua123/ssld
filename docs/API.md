@@ -57,9 +57,11 @@
   "algorithm": "RSA2048", "dns_access_id": 1, "eab_id": 0, "account_id": 0,
   "end_day": 30, "max_wait": 120, "certificate_timeout": 60,
   "ari_enabled": true, "skip_check": false, "force": false,
-  "workflow_id": 0, "history_id": ""
+  "nameservers": ["1.1.1.1:53"], "workflow_id": 0, "history_id": ""
 }
 ```
+
+`nameservers` 可省略，省略时用服务端 `acme.nameservers`。它决定触发挑战前用哪些解析器确认 TXT：DNS-01 只认解析器答案，厂商 API 能读回记录并不代表权威服务器已经在应答这个新名字（Cloudflare 实测差 2–4 秒），因此名字解析不到时会**中止签发**并说明原因，而不是把 `NXDOMAIN` 丢给 CA。需要跳过确认时用 `skip_check`。
 
 支持 CA：`letsencrypt`、`zerossl`、`google`、`sslcom`、`sslcom-rsa`、`sslcom-ecc`、`buypass`、`litessl`、`custom`（custom 必须给 `cadirurl`；Google / SSL.com / custom 需要 EAB）。算法：`RSA2048` / `RSA3072` / `RSA4096` / `RSA8192` / `EC256` / `EC384`。
 

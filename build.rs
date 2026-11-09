@@ -25,8 +25,14 @@ fn main() {
     let built_at = chrono_like();
     println!("cargo:rustc-env=SSLD_COMMIT={commit}{}", if dirty { "+dirty" } else { "" });
     println!("cargo:rustc-env=SSLD_BUILT_AT={built_at}");
-    // Rebuild the stamp whenever the checked-out revision changes.
+    // Watch the sources as well as the revision. Emitting any `rerun-if-changed`
+    // switches cargo from "rerun on any change" to "rerun only on these", so
+    // listing only `.git` left `built_at` and the `+dirty` suffix stale after
+    // ordinary source edits.
+    println!("cargo:rerun-if-changed=src");
+    println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=.git/HEAD");
+    println!("cargo:rerun-if-changed=.git/index");
     println!("cargo:rerun-if-changed=.git/refs/heads");
 }
 

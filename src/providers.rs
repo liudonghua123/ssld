@@ -179,6 +179,7 @@ pub const EVENTS: &[Spec] = &[
     ("acme.order_failed", "ACME order failed", ""),
     ("acme.ari_replacement", "ARI replacement order", "RFC 9773 replaces field"),
     ("dns.propagated", "DNS-01 propagation checked", "TXT confirmed against nameservers"),
+    ("dns.not_propagated", "DNS-01 record not resolvable", "Issuance stopped before the CA was asked to validate"),
     ("dns.check_unavailable", "DNS resolver unavailable", "Falling back to CA-side validation"),
     ("ca.created", "Private CA created", ""),
     ("ca.deleted", "Private CA deleted", ""),

@@ -112,17 +112,21 @@ apply_certificate
   │    ├─ 选 dns-01 challenge，计算 keyAuthorization 与 TXT 值
   │    └─ dns::set_record  写入 TXT
   │       （通配符与基础域共用同一个 _acme-challenge owner 名，两条值必须并存）
-  ├─ 阶段二：dns::confirm_txt 逐条确认可见（Cloudflare API → UDP 解析 → DoH）
+  ├─ 阶段二：dns::confirm_txt 逐条确认 **解析器** 能查到（UDP → DoH），查不到就中止
   ├─ 阶段三：逐个 POST challenge url，轮询到 valid / invalid
   │           invalid 时带出 CA 返回的 error detail 与期望的 TXT 值
-  ├─ finalize          提交 CSR（generate_csr）
+  ├─ finalize          提交 CSR（generate_csr，RSA 由 aws-lc-rs 生成、EC 由 rcgen 生成）
   ├─ 下载证书链，拆分 leaf / issuer
   └─ 清理所有 TXT 记录（成功与失败路径均清理）→ save() → emit(cert.issued | cert.renewal.succeeded)
 ```
 
 挑战必须分三个阶段，不能一边写一边验：`x.example.com` 与 `*.example.com` 的授权点同名（`_acme-challenge.example.com`）却要求两条不同值的 TXT，逐条「写入 → 验证」会让第二次写入与第一次的验证互相干扰。
 
-确认 TXT 是否可见时按可靠性递降尝试：**Cloudflare 直接问自己的 API**（反映权威状态、立即可读），失败后退回普通 UDP 解析，再退回 DoH（443 端口，绕开被封锁的 UDP 53）。都没有结果时不阻断签发，交给 CA 侧校验。
+**确认只认解析器答案**，厂商 API 的回显只作为诊断信息。这不是保守，而是实测差异：Cloudflare 的 `POST /dns_records` 约 70ms 就返回，`GET /dns_records` 也能立刻读回该记录，但它的权威服务器要 ~2–4 秒才开始应答这个新名字。把 API 回显当成「已传播」会让 CA 在窗口内去查，得到的是 `NXDOMAIN`（名字还不存在），而不是「没有 TXT」——这正是 `app.iman.us.ci` + `*.app.iman.us.ci` 申请失败的成因。因此：
+
+- `confirm_txt` 依次问 UDP 53（配置的 `nameservers`，默认 8.8.8.8 / 1.1.1.1 / 223.5.5.5，并发发出）与三个 DoH 端点（alidns / doh.pub / dns.google，并发发出），只有拿到匹配值才算确认。
+- `SERVFAIL` / `REFUSED` 是「这个服务器答不了」，不是「记录不存在」；早期版本把它当空答案，导致 DoH 回退永远不会被尝试（第一个返回 SERVFAIL 的端点就把路堵死了）。
+- 确认失败时**不会触发挑战**：直接返回「记录不可解析」并说明原因，避免白烧一次校验失败与速率限额。确需跳过时用 `skip_check`，或给该次申请指定 `nameservers`。
 
 **JWS 的两条硬性规则**（写错时宽松的 mock 不会报错，只有真实 CA 会拒绝）：
 
