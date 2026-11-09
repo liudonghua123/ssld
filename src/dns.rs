@@ -6,7 +6,7 @@ use crate::error::{AppError, Result};
 use crate::models::Access;
 use crate::state::Shared;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -98,23 +98,17 @@ const CF_DEFAULT_API: &str = "https://api.cloudflare.com/client/v4";
 
 /// `(mode, headers)` where mode is `token` or `global_key`.
 ///
-/// Cloudflare rejects a token that arrives alongside an account email (it reads
-/// that pair as a Global API key), so an explicit `mode` wins and the legacy
-/// "email present means global key" rule only applies when mode is absent.
+/// A token is the default and the only method the UI offers. Cloudflare reads a
+/// request that carries both a token and an account email as a Global API key
+/// and rejects it, so an email field alone must never flip the mode — only an
+/// explicit `mode` does.
 fn cf_auth(access: &Access) -> Result<(String, Vec<(String, String)>)> {
     let email = cfg_str(access, "email", "");
     let key = cfg_str(access, "api_key", "");
     if key.trim().is_empty() {
-        return Err(AppError::bad_request(
-            "Cloudflare needs an API token (or a Global API key) in the credential"));
+        return Err(AppError::bad_request("Cloudflare needs an API token in the credential"));
     }
-    let mode = match cfg_str(access, "mode", "").as_str() {
-        "token" => "token",
-        "global_key" => "global_key",
-        _ if email.trim().is_empty() => "token",
-        _ => "global_key",
-    };
-    if mode == "global_key" {
+    if cfg_str(access, "mode", "") == "global_key" {
         if email.trim().is_empty() {
             return Err(AppError::bad_request(
                 "a Cloudflare Global API key also needs the account email"));
@@ -130,15 +124,15 @@ fn cf_api(access: &Access) -> String {
     base.trim_end_matches('/').to_string()
 }
 
-/// Authenticated Cloudflare call that turns `success: false` into a readable
-/// error instead of leaving callers to parse an empty `result`.
-async fn cf_request(core: &Shared, access: &Access, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value> {
+/// Raw Cloudflare call: HTTP status plus the decoded body, with `success: false`
+/// left intact so callers can diagnose a failure instead of just surfacing it.
+async fn cf_raw(core: &Shared, access: &Access, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<(u16, Value)> {
     let url = format!("{}{}", cf_api(access), path);
     let mut req = core.http.request(method, &url);
     for (k, v) in cf_auth(access)?.1 { req = req.header(k, v); }
     if let Some(b) = body { req = req.json(&b); }
     let resp = req.send().await.map_err(|e| AppError::bad_gateway(format!("cloudflare: {e}")))?;
-    let status = resp.status();
+    let status = resp.status().as_u16();
     let text = resp.text().await.unwrap_or_default();
     // A non-JSON body means an edge/proxy error page; keep a short excerpt.
     let value: Value = serde_json::from_str(&text).unwrap_or_else(|_| {
@@ -146,19 +140,34 @@ async fn cf_request(core: &Shared, access: &Access, method: reqwest::Method, pat
         s.truncate(s.char_indices().nth(160).map(|(i, _)| i).unwrap_or(s.len()));
         json!({ "success": false, "raw": s })
     });
-    let ok = status.is_success() && value.get("success").and_then(|s| s.as_bool()) != Some(false);
-    if !ok {
-        let msg = value.get("errors").and_then(|e| e.as_array()).and_then(|a| a.first())
-            .and_then(|e| e.get("message")).and_then(|m| m.as_str())
-            .map(str::to_string)
-            .or_else(|| value.get("raw").and_then(|r| r.as_str()).map(str::to_string))
-            .unwrap_or_else(|| "no error body".into());
-        let hint = match status.as_u16() {
-            401 | 403 => " — the token is rejected or lacks the Zone:Read / DNS:Edit permission for this zone",
+    Ok((status, value))
+}
+
+/// First Cloudflare error as `message` plus its numeric code, if present.
+fn cf_error_text(value: &Value) -> (String, Option<i64>) {
+    let first = value.get("errors").and_then(|e| e.as_array()).and_then(|a| a.first());
+    let msg = first.and_then(|e| e.get("message")).and_then(|m| m.as_str())
+        .map(str::to_string)
+        .or_else(|| value.get("raw").and_then(|r| r.as_str()).map(str::to_string))
+        .unwrap_or_else(|| "no error body".into());
+    let code = first.and_then(|e| e.get("code")).and_then(|c| c.as_i64());
+    (msg, code)
+}
+
+/// Authenticated Cloudflare call that turns `success: false` into a readable
+/// error instead of leaving callers to parse an empty `result`.
+async fn cf_request(core: &Shared, access: &Access, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value> {
+    let (status, value) = cf_raw(core, access, method, path, body).await?;
+    if status >= 300 || value.get("success").and_then(|s| s.as_bool()) == Some(false) {
+        let (msg, code) = cf_error_text(&value);
+        let code = code.map(|c| format!(" [code {c}]")).unwrap_or_default();
+        let hint = match status {
+            401 => " — Cloudflare did not accept this credential",
+            403 => " — the credential is valid but not allowed to do this (check Zone:Read and Zone:DNS:Edit)",
             404 => " — nothing matched this API path or zone id",
             _ => "",
         };
-        return Err(AppError::bad_gateway(format!("Cloudflare API {status}: {msg}{hint}")));
+        return Err(AppError::bad_gateway(format!("Cloudflare API {status}: {msg}{code}{hint}")));
     }
     Ok(value)
 }
@@ -191,8 +200,9 @@ fn remember_zone(key: &str, id: &str, name: &str) {
 
 static ZONE_CACHE: OnceLock<Mutex<HashMap<String, (String, String, i64)>>> = OnceLock::new();
 
-/// Zones this credential can read, as `{id, name, status}`. Used both for
-/// discovery and for error messages that show what the token can see.
+/// Zones this credential can read, as `{id, name, status, permissions, account}`.
+/// `permissions` is Cloudflare's own answer to "what may this token do here",
+/// which is the most useful thing to show when someone asks why a call failed.
 async fn cf_zones(core: &Shared, access: &Access) -> Result<Vec<Value>> {
     let mut out: Vec<Value> = Vec::new();
     for page in 1..=3 {
@@ -204,6 +214,8 @@ async fn cf_zones(core: &Shared, access: &Access) -> Result<Vec<Value>> {
             "id": z.get("id").cloned().unwrap_or(Value::Null),
             "name": z.get("name").cloned().unwrap_or(Value::Null),
             "status": z.get("status").cloned().unwrap_or(Value::Null),
+            "permissions": z.get("permissions").cloned().unwrap_or(Value::Null),
+            "account": z.pointer("/account/id").cloned().unwrap_or(Value::Null),
         })));
         if got < 50 { break; }
     }
@@ -249,6 +261,131 @@ async fn cf_zone(core: &Shared, access: &Access, fqdn: &str) -> Result<(String, 
                  Set `zone` on the credential if the domain lives in a different account.")))
         }
     }
+}
+
+/// Explain *why* a Cloudflare capability call failed.
+///
+/// Cloudflare has two token scopes: user-owned tokens answer
+/// `/user/tokens/verify`, account-owned tokens only answer
+/// `/accounts/{id}/tokens/verify`. Validating on the user endpoint therefore
+/// rejects perfectly good account tokens with `401 Invalid API Token`, which is
+/// exactly the false negative this function exists to explain. Authentication is
+/// judged by real work; this only runs after that work already failed.
+async fn cf_diagnose(core: &Shared, access: &Access, mode: &str, cause: AppError) -> AppError {
+    let mut notes: Vec<String> = vec![cause.to_string()];
+    if mode != "token" { return AppError::bad_gateway(notes.join(". ")); }
+
+    let account_id = cfg_str(access, "account_id", "").trim().to_string();
+    let verify = if account_id.is_empty() {
+        "/user/tokens/verify".to_string()
+    } else {
+        format!("/accounts/{account_id}/tokens/verify")
+    };
+    match cf_raw(core, access, reqwest::Method::GET, &verify, None).await {
+        Ok((status, v)) if status < 300 => {
+            let state = v.pointer("/result/status").and_then(|s| s.as_str()).unwrap_or("unknown");
+            notes.push(format!("`{verify}` reports the token as {state}"));
+            if state == "active" {
+                notes.push("the token itself is fine, so what is missing is scope: it needs \
+                            Zone:Read and Zone:DNS:Edit on the zone you are issuing for".into());
+            }
+        }
+        Ok((_, v)) => {
+            let (msg, code) = cf_error_text(&v);
+            let code = code.map(|c| format!(" [code {c}]")).unwrap_or_default();
+            notes.push(format!("`{verify}` does not accept it either: {msg}{code}"));
+            if verify.starts_with("/user/") {
+                notes.push("note that a valid account-owned token also returns 401 here — \
+                            Cloudflare only verifies those under /accounts/<id>/tokens/verify, \
+                            so this response alone does not mean the token is bad".into());
+            }
+            notes.push("check the token's permissions are Zone:Read plus Zone:DNS:Edit and \
+                        that its zone resources include the domain".into());
+        }
+        Err(e) => notes.push(format!("`{verify}` could not be reached: {e}")),
+    }
+    AppError::bad_gateway(notes.join(". "))
+}
+
+/// TXT values for `fqdn` over DNS-over-HTTPS.
+///
+/// UDP port 53 is frequently blocked on the machine running ssld (corporate or
+/// campus networks), and then a plain resolver lookup reports "no answer" even
+/// though the record is live. DoH rides on 443, which almost always works.
+async fn txt_via_doh(core: &Shared, fqdn: &str) -> Option<Vec<String>> {
+    let name = fqdn.trim_end_matches('.');
+    for endpoint in [
+        format!("https://dns.alidns.com/resolve?name={name}&type=TXT"),
+        format!("https://doh.pub/dns-query?name={name}&type=TXT"),
+        format!("https://dns.google/resolve?name={name}&type=TXT"),
+    ] {
+        let resp = match core.http.get(&endpoint)
+            .header("accept", "application/dns-json")
+            .timeout(std::time::Duration::from_secs(6))
+            .send().await { Ok(r) => r, Err(_) => continue };
+        let body: Value = match resp.json().await { Ok(v) => v, Err(_) => continue };
+        // Status 3 is NXDOMAIN: a definite answer, not a failure to ask.
+        if body.get("Status").and_then(|s| s.as_i64()) == Some(3) { return Some(Vec::new()); }
+        let mut out: Vec<String> = Vec::new();
+        if let Some(answers) = body.get("Answer").and_then(|a| a.as_array()) {
+            for a in answers.iter().filter(|a| a.get("type").and_then(|t| t.as_i64()) == Some(16)) {
+                if let Some(data) = a.get("data").and_then(|d| d.as_str()) {
+                    // DoH returns TXT data wrapped in quotes, sometimes split.
+                    let joined: String = data.split("\" \"").collect::<Vec<_>>().join("");
+                    out.push(joined.trim_matches('"').to_string());
+                }
+            }
+        }
+        return Some(out);
+    }
+    None
+}
+
+/// The TXT value a dns-01 challenge requires at this owner name.
+pub fn challenge_txt_value(key_auth: &str) -> String {
+    crate::crypto::b64url(&crate::crypto::sha256(key_auth.as_bytes()))
+}
+
+/// Wait until `expected` shows up in the TXT records for `domain`.
+///
+/// Tries the provider's own API first when it can answer authoritatively
+/// (Cloudflare publishes records through its API the moment they are written),
+/// then a normal resolver, then DoH. Returns `(confirmed, how)` so the caller
+/// can report which path proved it.
+pub async fn confirm_txt(core: &Shared, access: &Access, domain: &str, expected: &str,
+                         nameservers: &[String], budget: u64) -> (bool, String) {
+    let fqdn = challenge_name(domain);
+    let started = std::time::Instant::now();
+    let deadline = budget.max(10);
+    loop {
+        if access.provider == "cloudflare" {
+            if let Ok((zone_id, _)) = cf_zone(core, access, &effective_fqdn(domain)).await {
+                if let Ok(v) = cf_request(core, access, reqwest::Method::GET,
+                    &format!("/zones/{zone_id}/dns_records?type=TXT&name={fqdn}&per_page=100"), None).await {
+                    let seen = v.get("result").and_then(|r| r.as_array()).map(|rows| rows.iter()
+                        .any(|r| r.get("content").and_then(|c| c.as_str()) == Some(expected))).unwrap_or(false);
+                    if seen {
+                        return (true, format!("cloudflare api, {}s", started.elapsed().as_secs()));
+                    }
+                }
+            }
+        }
+        if let Some(values) = txt_values(&fqdn, nameservers).await {
+            if values.iter().any(|v| v == expected) {
+                return (true, format!("resolver, {}s", started.elapsed().as_secs()));
+            }
+        }
+        // UDP answered but without our value (or did not answer at all): a
+        // cached negative or a blocked resolver both land here, so ask over 443.
+        if let Some(values) = txt_via_doh(core, &fqdn).await {
+            if values.iter().any(|v| v == expected) {
+                return (true, format!("doh, {}s", started.elapsed().as_secs()));
+            }
+        }
+        if started.elapsed().as_secs() >= deadline { break; }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+    (false, format!("not visible after {deadline}s"))
 }
 
 /// `present` adds the TXT record, `cleanup` removes it.
@@ -360,30 +497,51 @@ pub async fn test_access(core: &Shared, access: &Access) -> Result<Value> {
 
     if provider == "cloudflare" {
         let (mode, _) = cf_auth(access)?;
-        if mode == "token" {
-            let v = cf_request(core, access, reqwest::Method::GET, "/user/tokens/verify", None).await?;
-            let state = v.pointer("/result/status").and_then(|s| s.as_str()).unwrap_or("unknown").to_string();
-            if state != "active" {
-                return Err(AppError::bad_gateway(format!("Cloudflare API token is not active (status: {state})")));
-            }
-            steps.push(json!({ "step": "authenticate", "ok": true, "method": "api token", "status": state }));
-            summary.push("API token active".into());
-        } else {
-            let v = cf_request(core, access, reqwest::Method::GET, "/user", None).await?;
-            let who = v.pointer("/result/email").and_then(|e| e.as_str()).unwrap_or("the account").to_string();
-            steps.push(json!({ "step": "authenticate", "ok": true, "method": "global api key", "account": who }));
-            summary.push(format!("global API key accepted for {who}"));
-        }
-        let zones = cf_zones(core, access).await?;
-        visible_zones = zones.iter().filter_map(|z| z.get("name").and_then(|n| n.as_str()).map(str::to_string)).collect();
+        // Judge the credential by what it can actually do. Cloudflare's
+        // `/user/tokens/verify` rejects valid account-owned tokens with
+        // `401 Invalid API Token`, so gating on it made working credentials look
+        // broken; listing zones proves the same thing and is real work.
+        let zones = match cf_zones(core, access).await {
+            Ok(z) => z,
+            Err(e) => return Err(cf_diagnose(core, access, &mode, e).await),
+        };
+        visible_zones = zones.iter()
+            .filter_map(|z| z.get("name").and_then(|n| n.as_str()).map(str::to_string)).collect();
         if visible_zones.is_empty() {
             return Err(AppError::bad_gateway(
-                "Cloudflare accepted the credential but it cannot read any zone. \
-                 Grant Zone:Read and DNS:Edit on the domain, then test again."));
+                "Cloudflare accepted the credential but it cannot read any zone. Grant Zone:Read \
+                 and Zone:DNS:Edit on the domain, or widen the token's zone resources, then test again."));
         }
+
+        // What Cloudflare itself says this credential may do, unioned over the
+        // visible zones. Showing this beats guessing at permissions.
+        let mut perms: BTreeSet<String> = BTreeSet::new();
+        let mut account = String::new();
+        for z in &zones {
+            if let Some(list) = z.get("permissions").and_then(|p| p.as_array()) {
+                for p in list.iter().filter_map(|p| p.as_str()) { perms.insert(p.to_string()); }
+            }
+            if account.is_empty() {
+                if let Some(a) = z.get("account").and_then(|a| a.as_str()) { account = a.to_string(); }
+            }
+        }
+        let can_write = perms.contains("#dns_records:edit");
+        let perms: Vec<String> = perms.into_iter().collect();
+
+        steps.push(json!({ "step": "authenticate", "ok": true,
+            "method": if mode == "token" { "api token" } else { "global api key" },
+            "account_id": if account.is_empty() { Value::Null } else { json!(account) } }));
         steps.push(json!({ "step": "list zones", "ok": true, "count": visible_zones.len(),
-            "zones": visible_zones.iter().take(10).collect::<Vec<_>>() }));
-        summary.push(format!("{} zone{} visible", visible_zones.len(), if visible_zones.len() == 1 { "" } else { "s" }));
+            "zones": visible_zones.iter().take(10).collect::<Vec<_>>(),
+            "dns_edit": can_write, "permissions": perms }));
+        summary.push(format!("{} accepted",
+            if mode == "token" { "API token" } else { "Global API key" }));
+        summary.push(format!("{} zone{} visible",
+            visible_zones.len(), if visible_zones.len() == 1 { "" } else { "s" }));
+        if !perms.is_empty() {
+            summary.push(if can_write { "DNS:Edit granted".into() }
+                else { "no DNS:Edit — the challenge write would be refused".to_string() });
+        }
     } else {
         steps.push(json!({ "step": "authenticate", "skipped": format!("{provider} has no read-only probe; set Test domain to verify writes") }));
     }

@@ -543,28 +543,19 @@
   // Cloudflare accepts two unrelated credential shapes. Sending a token with an
   // account email makes Cloudflare treat it as a Global API key and reject it,
   // so the form asks which one is being used instead of guessing.
+  // Tokens are the only method offered. Both account-owned and user-owned
+  // tokens work, while a Global API key cannot be scoped to a single zone and
+  // is rejected outright when it travels alongside a token.
   function cloudflareFields(config) {
-    const mode = config.mode === 'global_key' ? 'global_key'
-      : config.mode === 'token' ? 'token'
-        : (config.email ? 'global_key' : 'token');
+    const cfg = config || {};
+    const legacy = cfg.mode === 'global_key' || (!cfg.mode && cfg.email);
     return `
-      <div class="form-field span-2"><label>Authentication</label><select id="cfMode">
-        <option value="token" ${mode === 'token' ? 'selected' : ''}>API token</option>
-        <option value="global_key" ${mode === 'global_key' ? 'selected' : ''}>Global API key and account email</option>
-      </select></div>
-      <div class="form-field span-2" data-auth-block="token">
+      <div class="form-field span-2">
         <label>API token</label>
-        <input data-field="api_key" data-kind="text" type="password" value="${esc(config.api_key || '')}" autocomplete="off" spellcheck="false">
-        <span class="field-hint">Needs Zone:Read and DNS:Edit on the zone you will issue for.</span>
+        <input data-field="api_key" data-kind="text" type="password" value="${esc(cfg.api_key || '')}" autocomplete="off" spellcheck="false">
+        <span class="field-hint">Account-owned and user-owned tokens both work. Needs Zone:Read and Zone:DNS:Edit on the zone you issue for.</span>
       </div>
-      <div class="form-field" data-auth-block="global_key">
-        <label>Account email</label>
-        <input data-field="email" data-kind="text" value="${esc(config.email || '')}" autocomplete="off">
-      </div>
-      <div class="form-field" data-auth-block="global_key">
-        <label>Global API key</label>
-        <input data-field="api_key" data-kind="text" type="password" value="${esc(config.api_key || '')}" autocomplete="off" spellcheck="false">
-      </div>`;
+      ${legacy ? '<p class="field-note span-2">This credential was saved with a Global API key. Paste an API token above to switch — saving drops the email field, since Global keys cannot be limited to one zone.</p>' : ''}`;
   }
 
   function credFieldsHtml(kind, provider, config) {
@@ -595,8 +586,6 @@
       $$('#credFields [data-auth-block]').forEach(el => { el.hidden = el.dataset.authBlock !== mode; });
       return;
     }
-    const cfMode = $('#cfMode')?.value;
-    if (cfMode) $$('#credFields [data-auth-block]').forEach(el => { el.hidden = el.dataset.authBlock !== cfMode; });
   }
 
   function collectCredConfig() {
@@ -625,11 +614,11 @@
       if (mode === 'password') delete cfg.key;
       else delete cfg.password;
     }
-    const cfMode = $('#cfMode')?.value;
-    if (cfMode) {
-      cfg.mode = cfMode;
-      // Only the free-text pair belongs to the global-key method.
-      if (cfMode === 'token') delete cfg.email;
+    // Cloudflare is token-only in the UI. Normalise on save so a legacy email
+    // field can never make Cloudflare read the request as a Global API key.
+    if ($('#credProvider')?.value === 'cloudflare') {
+      cfg.mode = 'token';
+      delete cfg.email;
     }
     return cfg;
   }
@@ -687,17 +676,18 @@
       const cfg = current && current.kind === kind && current.provider === provider ? current.config : {};
       $('#credFields').innerHTML = credFieldsHtml(kind, provider, cfg);
       const entry = providerEntry(kind, provider);
+      const count = String((entry && entry.detail) || '').split(',').filter(Boolean).length;
       $('#credProviderHint').textContent = provider === 'ssh'
         ? 'Unlocks password and private key authentication, plus optional pre and post deploy commands.'
         : provider === 'cloudflare'
-          ? 'Cloudflare · an API token, or a Global API key together with the account email'
-          : entry ? `${entry.name} · ${(String(entry.detail || '').split(',').filter(Boolean).length)} fields` : '';
+          ? 'Cloudflare · a single API token, scoped to the zones it should manage'
+          : entry ? `${entry.name} · ${count} field${count === 1 ? '' : 's'}` : '';
       syncSshMode();
     };
     $('#credKind').addEventListener('change', renderProviders);
     $('#credProvider').addEventListener('change', renderFields);
     $('#credFields').addEventListener('change', (ev) => {
-      if (ev.target.id === 'sshMode' || ev.target.id === 'cfMode') syncSshMode();
+      if (ev.target.id === 'sshMode') syncSshMode();
     });
     renderProviders();
   }

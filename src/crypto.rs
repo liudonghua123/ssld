@@ -440,7 +440,15 @@ impl JwsKey {
             None => { obj.insert("jwk".into(), self.jwk.clone()); }
         }
         let p64 = b64url(serde_json::to_vec(&header)?.as_slice());
-        let q64 = b64url(serde_json::to_vec(payload)?.as_slice());
+        // RFC 8555 §6.3: a POST-as-GET carries an empty payload, and base64url
+        // of zero bytes is "". Serialising `null` instead would send "bnVsbA",
+        // which a CA reads as "here is a JSON body for an endpoint that takes
+        // none" and rejects — Let's Encrypt answers 400 "Invalid status value".
+        let q64 = if payload.is_null() {
+            String::new()
+        } else {
+            b64url(serde_json::to_vec(payload)?.as_slice())
+        };
         let signing_input = format!("{p64}.{q64}");
         let rng = ring::rand::SystemRandom::new();
         let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &self.pkcs8, &rng)
@@ -448,5 +456,58 @@ impl JwsKey {
         let sig = kp.sign(&rng, signing_input.as_bytes())
             .map_err(|e| AppError::internal(format!("ACME sign: {e:?}")))?;
         Ok(json!({ "protected": p64, "payload": q64, "signature": b64url(sig.as_ref()) }))
+    }
+}
+
+#[cfg(test)]
+mod jws_tests {
+    use super::*;
+
+    fn sign(payload: &Value, kid: Option<&str>) -> Value {
+        let key = JwsKey::generate().expect("key");
+        key.sign(&json!({"alg":"ES256"}), payload, kid, "nonce-1", "https://ca.example/new-order")
+            .expect("jws")
+    }
+
+    #[test]
+    fn post_as_get_signs_an_empty_payload() {
+        // RFC 8555 §6.3: a POST-as-GET carries an empty payload, and base64url
+        // of zero bytes is "". Serialising `null` instead yields "bnVsbA", which
+        // Let's Encrypt rejects with 400 "Invalid status value" — the exact
+        // failure that broke real issuance while the mock happily accepted it.
+        assert_eq!(sign(&Value::Null, Some("https://ca.example/acct/1"))["payload"], "");
+    }
+
+    #[test]
+    fn a_real_payload_is_still_encoded() {
+        let payload = sign(&json!({"identifiers": []}), None)["payload"].as_str().unwrap_or("").to_string();
+        assert!(!payload.is_empty(), "a normal POST must carry an encoded body");
+        assert_ne!(payload, "bnVsbA");
+    }
+
+    #[test]
+    fn new_account_carries_a_jwk_and_later_calls_carry_kid() {
+        // Both headers are base64url JSON; decode just enough to inspect them.
+        let decode = |p: &str| -> Value {
+            const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let mut out = Vec::new();
+            let (mut acc, mut bits) = (0u32, 0u32);
+            for ch in p.bytes() {
+                let Some(v) = ALPHABET.iter().position(|c| *c == ch) else { break };
+                acc = (acc << 6) | v as u32;
+                bits += 6;
+                if bits >= 8 { bits -= 8; out.push((acc >> bits) as u8); }
+            }
+            serde_json::from_slice(&out).unwrap_or(Value::Null)
+        };
+        let jwk_call = sign(&json!({}), None);
+        let head = decode(jwk_call["protected"].as_str().unwrap());
+        assert!(head.get("jwk").is_some(), "newAccount must embed the JWK");
+        assert!(head.get("kid").is_none(), "newAccount must not carry a kid");
+
+        let kid_call = sign(&json!({}), Some("https://ca.example/acct/1"));
+        let head = decode(kid_call["protected"].as_str().unwrap());
+        assert_eq!(head["kid"], "https://ca.example/acct/1");
+        assert!(head.get("jwk").is_none(), "an account request must not embed a JWK");
     }
 }

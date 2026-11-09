@@ -49,7 +49,7 @@ ssld 将 TLS 证书的完整生命周期 —— ACME 注册、DNS-01 验证、�
 
 ![事件流](docs/screenshots/events.jpg)
 
-**凭据** —— 表单按各服务商声明的字段自动生成，不用手写 JSON；kind 与 provider 联动，SSH 主机同时支持私钥与用户名密码；「保存并测试」一键落库并跑连通性探测。DNS 类凭据的探测会先验证认证是否通过、列出该凭据能看到哪些 zone；填了可选的**测试域名**后，还会真的写一条 TXT、读回校验再删掉。Cloudflare 会在表单里先问清是「API token」还是「Global API key + 账号邮箱」——token 若和邮箱一起发送，Cloudflare 会当成 Global Key 直接拒绝：
+**凭据** —— 表单按各服务商声明的字段自动生成，不用手写 JSON；kind 与 provider 联动，SSH 主机同时支持私钥与用户名密码；「保存并测试」一键落库并跑连通性探测。DNS 类凭据的探测会先验证认证是否通过、列出该凭据能看到哪些 zone；填了可选的**测试域名**后，还会真的写一条 TXT、读回校验再删掉。Cloudflare 只填一个 **API token**——account-owned 与 user-owned 两种 token 都支持，测试结果会直接列出 Cloudflare 实际授予该 token 的权限（少了 `DNS:Edit` 在签发失败之前就能看到）：
 
 ![凭据](docs/screenshots/credential-form.jpg)
 
@@ -194,6 +194,8 @@ curl -s http://127.0.0.1:7979/mcp -H 'Content-Type: application/json' \
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 模块地图、数据模型、ACME 流程、工作流与调度、存储与安全边界 |
 | [README.md](README.md) | English README |
 | [tests/smoke.js](tests/smoke.js) | 端到端冒烟测试（38 项检查） |
+| [tests/verify-dns-acme.mjs](tests/verify-dns-acme.mjs) | DNS 凭据测试与完整 ACME 签发，跑本地 Cloudflare / ACME 双 mock（18 项） |
+| [tests/verify-cf-auth.mjs](tests/verify-cf-auth.mjs) | Cloudflare token 四种形态：account-owned、user-owned、只读、已吊销（18 项） |
 
 ---
 
@@ -204,6 +206,10 @@ curl -s http://127.0.0.1:7979/mcp -H 'Content-Type: application/json' \
 - `cargo check`、`cargo build`：**0 error、0 warning**。
 - 前端设计检查（仓库外的设计评审脚本，不随源码分发）：静态规范检查 **0 FAIL**；1440 / 768 / 390 三档视口检查 **0 FAIL、0 WARN**。
 - 端到端冒烟测试 `node tests/smoke.js [port]`：**38 / 38 通过**（在全新空状态与示例配置下运行），覆盖服务与静态资源、私有 CA 三级层级与约束、证书导入与 SAN、ZIP 导出、流水线构建与执行、监控批量导入、网关兼容性、CLI 控制动作返回 `410 Gone`、Webhook 与事件词表、审计与备份恢复、MCP 工具列表及 5 个高层工具。
+- `node tests/verify-dns-acme.mjs [port]`：**18 / 18 通过**。直接打真实 HTTP API，对端是本地 Cloudflare mock 与本地 ACME 目录；mock 会强制两条协议规则（宽松 mock 会掩盖它们）：POST-as-GET 的 payload 必须为空，`newAccount` 必须内嵌 JWK 且不带 `kid`。覆盖 `app.iman.us.ci` → `iman.us.ci` 的 zone 解析、`newOrder` 里的通配符标识符、签发证书带通配符 SAN、跳过已 valid 的 authz、挑战失败后不留 TXT。
+- `node tests/verify-cf-auth.mjs [port]`：**18 / 18 通过**。四种 token 形态——`/user/tokens/verify` 返回 401 但能正常列 zone 的 account-owned token、user-owned token、只读 token、已吊销 token——证明凭据测试是按能力判断而非某个身份端点。
+- `cargo test`：**9 / 9 通过**，含上述 JWS payload 与 header 规则。
+- 真实环境验证：在真实 Cloudflare zone 上对 `app.iman.us.ci` + `*.app.iman.us.ci` 完成了一次 Let's Encrypt 签发，证书同时带两个 SAN、链完整、无残留 TXT 记录。
 - Webhook 专项：签名与 `crypto.createHmac` 逐字节比对（VALID）、事件过滤、自定义 header、模板渲染、投递台账、测试发送、重放、统计、SSE 实时广播全部通过。
 
 ### 已知边界

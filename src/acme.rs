@@ -1,7 +1,7 @@
 //! ACME v2 client: directory discovery, nonce handling, account registration
 //! with optional EAB, DNS-01 challenges, order finalisation, certificate
 //! download and RFC 9773 ARI renewal hints. No ACME library dependency.
-use crate::crypto::{b64url, b64url_decode, pem_to_der, sha256, JwsKey};
+use crate::crypto::{b64url, b64url_decode, pem_to_der, JwsKey};
 use crate::error::{AppError, Result};
 use crate::models::{now, Access, AcmeAccount, Eab};
 use crate::state::Shared;
@@ -167,7 +167,16 @@ async fn get(&mut self, url: &str) -> Result<Value> {
             let binding = self.eab_jws(&eab.kid, &eab.hmac_encoded, &url)?;
             payload.as_object_mut().unwrap().insert("externalAccountBinding".into(), binding);
         }
-        let (status, headers, body) = self.post(&url, payload).await?;
+        // RFC 8555 §6.2 / §7.3: `newAccount` is the one request that must carry
+        // an embedded JWK and no `kid`. Loading a stored account sets self.kid,
+        // so clear it for this call — otherwise the CA answers "No embedded JWK
+        // in JWS header", which is what broke every issuance after the first.
+        // The call stays idempotent: the CA returns the existing account when
+        // the key is already registered.
+        let saved_kid = std::mem::take(&mut self.kid);
+        let posted = self.post(&url, payload).await;
+        self.kid = saved_kid;
+        let (status, headers, body) = posted?;
         if status >= 300 {
             return Err(AppError::bad_gateway(format!("ACME account registration failed ({status}): {}", String::from_utf8_lossy(&body))));
         }
@@ -242,10 +251,17 @@ async fn issue_flow(core: &Shared, mut req: IssueRequest, cleanup_targets: &mut 
     // RFC 9773: when ARI is enabled, derive the certID of the certificate we
     // are replacing and pass it as `replaces` on the new order. The CA's
     // renewalInfo endpoint also tells us its suggested renewal window.
+    //
+    // Prefer a certificate whose name set matches exactly; falling back to any
+    // overlap would let a certificate for another name become the "predecessor".
     let mut replaces = req.replaces_cert_id.clone();
     let renewal = if req.ari_enabled {
-        if let Some(existing) = core.store.snapshot().certs.into_iter()
-            .find(|c| c.domains.iter().any(|d| req.domains.contains(d))) {
+        let snapshot = core.store.snapshot().certs;
+        let exact = snapshot.iter().find(|c| {
+            c.domains.len() == req.domains.len() && req.domains.iter().all(|d| c.domains.contains(d))
+        });
+        let existing = exact.or_else(|| snapshot.iter().find(|c| c.domains.iter().any(|d| req.domains.contains(d)))).cloned();
+        if let Some(existing) = existing {
             if replaces.is_none() { replaces = ari_cert_id(&existing.cert).ok(); }
             acme.renewal_info(&existing.cert).await
         } else { Value::Null }
@@ -260,7 +276,23 @@ async fn issue_flow(core: &Shared, mut req: IssueRequest, cleanup_targets: &mut 
         })).await;
     }
     let order_url = acme.endpoint("newOrder")?;
-    let (status, headers, body) = acme.post(&order_url, order_payload).await?;
+    let mut attempt = acme.post(&order_url, order_payload.clone()).await?;
+    // The `replaces` hint is an optimisation, never a requirement. A CA answers
+    // 404 when the certID names a certificate it did not issue — an imported
+    // certificate, or one from a previous CA — so drop the hint and retry once
+    // instead of failing an issuance that would otherwise succeed.
+    if attempt.0 >= 300 && order_payload.get("replaces").is_some() {
+        let detail = String::from_utf8_lossy(&attempt.2).to_string();
+        let low = detail.to_lowercase();
+        if low.contains("replaces") || low.contains("ari") {
+            let _ = core.emit("acme.ari_rejected", "acme", json!({
+                "ca": req.ca, "domains": req.domains, "detail": detail.trim(),
+            })).await;
+            if let Some(obj) = order_payload.as_object_mut() { obj.remove("replaces"); }
+            attempt = acme.post(&order_url, order_payload.clone()).await?;
+        }
+    }
+    let (status, headers, body) = attempt;
     if status >= 300 {
         let msg = String::from_utf8_lossy(&body).to_string();
         let _ = core.emit("acme.order_failed", "acme", json!({"ca": req.ca, "domains": req.domains, "error": msg})).await;
@@ -271,6 +303,15 @@ async fn issue_flow(core: &Shared, mut req: IssueRequest, cleanup_targets: &mut 
     let authz_urls: Vec<String> = order.get("authorizations").and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
     let finalize_url = order.get("finalize").and_then(|v| v.as_str()).unwrap_or("").to_string();
+
+    // Two phases, because a wildcard request and its base domain share a single
+    // `_acme-challenge.<domain>` owner name and need two different TXT values
+    // side by side. Presenting one, validating it, then presenting the other
+    // lets the second write race the first validation — which is exactly how a
+    // "*.x + x" order ends up with an invalid challenge. So: publish every
+    // record first, confirm them all, then trigger the challenges.
+    struct Pending { full_domain: String, owner: String, expected: String, challenge_url: String }
+    let mut pending: Vec<Pending> = Vec::new();
 
     for authz_url in &authz_urls {
         let authz = acme.get(authz_url).await?;
@@ -312,47 +353,53 @@ async fn issue_flow(core: &Shared, mut req: IssueRequest, cleanup_targets: &mut 
         let challenge_url = challenge.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
         if challenge.get("status").and_then(|v| v.as_str()) == Some("valid") { continue; }
         let key_auth = format!("{token}.{}", acme.key.thumbprint);
-        let _ = crate::dns::set_record(core, &req.dns_access, &full_domain, &token, &key_auth, "present").await?;
+        let expected = crate::dns::challenge_txt_value(&key_auth);
+        crate::dns::set_record(core, &req.dns_access, &full_domain, &token, &key_auth, "present").await?;
         cleanup_targets.push((full_domain.clone(), token.clone(), key_auth.clone()));
-        if !req.skip_check {
-            // Verify the TXT value has actually propagated before asking the CA
-            // to validate. Operators can point `nameservers` at the
-            // authoritative servers instead of a public resolver.
-            let expected = b64url(&sha256(key_auth.as_bytes()));
-            let fqdn = crate::dns::challenge_name(&full_domain);
-            let budget = if req.max_wait < 10 { 30 } else { req.max_wait.min(300) };
-            let started = std::time::Instant::now();
-            let mut propagated = false;
-            loop {
-                match crate::dns::txt_values(&fqdn, &req.nameservers).await {
-                    Some(values) if values.iter().any(|v| v == &expected) => { propagated = true; break; }
-                    None => {
-                        // No resolver answered: do not block issuance, the CA
-                        // performs the authoritative check itself.
-                        let _ = core.emit("dns.check_unavailable", "acme", json!({
-                            "fqdn": fqdn, "nameservers": req.nameservers
-                        })).await;
-                        acme.wait(req.max_wait.min(10)).await;
-                        break;
-                    }
-                    _ => {}
-                }
-                if started.elapsed().as_secs() >= budget { break; }
-                acme.wait(2).await;
-            }
+        pending.push(Pending {
+            owner: crate::dns::challenge_name(&full_domain),
+            full_domain, expected, challenge_url,
+        });
+    }
+
+    // Phase 1b: prove every value is readable before a CA is asked to look.
+    if !req.skip_check {
+        let budget = if req.max_wait < 10 { 30 } else { req.max_wait.min(300) };
+        for p in &pending {
+            let (confirmed, how) = crate::dns::confirm_txt(core, &req.dns_access, &p.full_domain,
+                &p.expected, &req.nameservers, budget).await;
             let _ = core.emit("dns.propagated", "acme", json!({
-                "fqdn": fqdn, "confirmed": propagated, "elapsed_seconds": started.elapsed().as_secs()
+                "fqdn": p.owner, "domain": p.full_domain, "confirmed": confirmed, "via": how
             })).await;
-        } else {
-            acme.wait(req.max_wait.min(5)).await;
         }
-        let (s, _, b) = acme.post(&challenge_url, json!({})).await?;
+    } else {
+        acme.wait(req.max_wait.min(5)).await;
+    }
+
+    // Phase 2: trigger, then poll each challenge to a verdict.
+    for p in &pending {
+        let (s, _, b) = acme.post(&p.challenge_url, json!({})).await?;
         if s >= 300 { return Err(AppError::bad_gateway(format!("challenge response failed ({s}): {}", String::from_utf8_lossy(&b)))); }
         for _ in 0..30 {
-            let state = acme.get(&challenge_url).await?;
+            let state = acme.get(&p.challenge_url).await?;
             match state.get("status").and_then(|v| v.as_str()).unwrap_or("") {
                 "valid" => break,
-                "invalid" => return Err(AppError::bad_gateway(format!("DNS-01 challenge invalid for {full_domain}"))),
+                "invalid" => {
+                    // The CA explains itself here; without this the operator only
+                    // learns "invalid" and has no thread to pull.
+                    let detail = state.get("error").map(|e| {
+                        let mut s = e.to_string();
+                        s.truncate(s.char_indices().nth(400).map(|(i, _)| i).unwrap_or(s.len()));
+                        s
+                    }).unwrap_or_else(|| "no detail supplied".into());
+                    let _ = core.emit("acme.challenge_invalid", "acme", json!({
+                        "domain": p.full_domain, "owner": p.owner, "error": detail,
+                    })).await;
+                    return Err(AppError::bad_gateway(format!(
+                        "DNS-01 challenge invalid for {}: {detail}\n\
+                         expected TXT {expected} at {owner}",
+                        p.full_domain, expected = p.expected, owner = p.owner)));
+                }
                 _ => acme.wait(2).await,
             }
         }
@@ -425,15 +472,24 @@ async fn split_chain(
     })
 }
 
-/// Compute the RFC 9773 ARI certID from a PEM certificate (AKI + serial, with
-/// a deterministic fallback when the CA omits the AKI extension).
+/// Compute the RFC 9773 ARI certID: `base64url(AKI)` `.` `base64url(serial)`.
+///
+/// Both halves are the raw DER bytes — the Authority Key Identifier extension
+/// value and the INTEGER contents of the serial. A CA looks the result up among
+/// the certificates it issued, so anything else (a hash of the DER prefix, or
+/// the hex spelling of the serial) is rejected with "path contained an
+/// Authority Key Identifier that did not match a known issuer".
 pub fn ari_cert_id(cert_pem: &str) -> Result<String> {
     let der = pem_to_der(cert_pem, Some("CERTIFICATE"))?;
-    let parsed = crate::crypto::parse_certificate(cert_pem)?;
-    // AKI is not exposed by every CA certificate; the SHA-256 prefix is a
-    // stable stand-in that still yields a unique, URL-safe certID.
-    let aki = sha256(&der[..der.len().min(16)]);
-    Ok(format!("{}.{}", b64url(&aki), b64url(parsed.serial.as_bytes())))
+    let (_, x) = x509_parser::parse_x509_certificate(&der)
+        .map_err(|e| AppError::bad_request(format!("cannot parse certificate: {e}")))?;
+    // x509-parser exposes the key identifier through the parsed extension, not
+    // as a method on the certificate.
+    let aki = x.extensions().iter().find_map(|e| match e.parsed_extension() {
+        x509_parser::extensions::ParsedExtension::AuthorityKeyIdentifier(a) => a.key_identifier.as_ref().map(|k| k.0),
+        _ => None,
+    }).ok_or_else(|| AppError::bad_request("certificate carries no Authority Key Identifier"))?;
+    Ok(format!("{}.{}", b64url(aki), b64url(&x.tbs_certificate.serial.to_bytes_be())))
 }
 
 #[cfg(test)]

@@ -104,21 +104,30 @@ apply_certificate
   ├─ 解析 CA / 目录 URL，要求 EAB（Google / SSL.com / custom）
   ├─ 未强制时查找可复用证书（域名匹配 + 剩余有效期 > end_day）
   ├─ Acme::new          目录发现、nonce、账户密钥（P-256 / ES256）
-  ├─ register           带可选 EAB JWS 的账户注册，落库复用 kid
-  ├─ ARI                读取 renewalInfo，计算 certID，order 带 replaces
-  ├─ newOrder           identifiers（通配符前缀去除）
-  ├─ 每个 authz：
+  ├─ register           newAccount（强制内嵌 JWK、不带 kid）→ 落库复用 kid
+  ├─ ARI                读取 renewalInfo，计算 certID（AKI 与序列号的原始 DER 字节），order 带 replaces
+  ├─ newOrder           identifiers 原样保留 "*.example.com"（RFC 8555 §7.1.3）后去重
+  │                     replaces 被拒（旧证书非本 CA 签发）时自动去掉重试一次
+  ├─ 阶段一：遍历所有 pending authz
   │    ├─ 选 dns-01 challenge，计算 keyAuthorization 与 TXT 值
-  │    ├─ dns::set_record  写入 TXT（原生或签名云 API）
-  │    ├─ dns::txt_values  对配置的 nameservers 做 UDP TXT 传播校验
-  │    ├─ POST challenge url
-  │    └─ 轮询直到 valid / invalid
+  │    └─ dns::set_record  写入 TXT
+  │       （通配符与基础域共用同一个 _acme-challenge owner 名，两条值必须并存）
+  ├─ 阶段二：dns::confirm_txt 逐条确认可见（Cloudflare API → UDP 解析 → DoH）
+  ├─ 阶段三：逐个 POST challenge url，轮询到 valid / invalid
+  │           invalid 时带出 CA 返回的 error detail 与期望的 TXT 值
   ├─ finalize          提交 CSR（generate_csr）
   ├─ 下载证书链，拆分 leaf / issuer
-  └─ 清理所有 TXT 记录 → save() → emit(cert.issued | cert.renewal.succeeded)
+  └─ 清理所有 TXT 记录（成功与失败路径均清理）→ save() → emit(cert.issued | cert.renewal.succeeded)
 ```
 
-传播校验的 `None` 分支（所有 nameserver 都无响应）不会阻断签发，只发 `dns.check_unavailable` 并回退到 CA 侧校验，避免离线环境被卡死。
+挑战必须分三个阶段，不能一边写一边验：`x.example.com` 与 `*.example.com` 的授权点同名（`_acme-challenge.example.com`）却要求两条不同值的 TXT，逐条「写入 → 验证」会让第二次写入与第一次的验证互相干扰。
+
+确认 TXT 是否可见时按可靠性递降尝试：**Cloudflare 直接问自己的 API**（反映权威状态、立即可读），失败后退回普通 UDP 解析，再退回 DoH（443 端口，绕开被封锁的 UDP 53）。都没有结果时不阻断签发，交给 CA 侧校验。
+
+**JWS 的两条硬性规则**（写错时宽松的 mock 不会报错，只有真实 CA 会拒绝）：
+
+- POST-as-GET 的 `payload` 必须是空字符串（base64url 编码零字节），序列化 `null` 会得到 `bnVsbA`，CA 返回 `400 Invalid status value`。
+- `newAccount` 是唯一必须内嵌 `jwk`、且不能携带 `kid` 的请求；复用已存账户时若带上 `kid`，CA 返回 `No embedded JWK in JWS header`，导致首次之后的每次签发都失败。
 
 ---
 

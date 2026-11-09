@@ -2,6 +2,7 @@
 /data
 /.smoke-data
 /.verify-data
+/.cf-data
 *.backup.json
 *.corrupt.*.json
 .DS_Store

@@ -43,6 +43,20 @@ const jwsPayload = (body) => {
   try { return JSON.parse(Buffer.from(body.payload || '', 'base64url').toString('utf8')); }
   catch { return null; }
 };
+// A POST-as-GET must carry an *empty* payload (RFC 8555 §6.3), which base64url
+// encodes to "". Real CAs answer 400 "Invalid status value" for anything else —
+// Let's Encrypt included. Mirroring that here is what catches a client that
+// serialises `null` into the payload instead of leaving it blank; a lenient mock
+// accepts both and hides the bug.
+const requireEmptyPayload = async (req, res) => {
+  let body = {};
+  try { body = JSON.parse((await readBody(req)) || '{}'); } catch { body = {}; }
+  if (body.payload !== '') {
+    json(res, 400, { type: 'urn:ietf:params:acme:error:malformed', detail: 'Invalid status value' });
+    return false;
+  }
+  return true;
+};
 
 // ---------------------------------------------------------------- Cloudflare
 function startCfMock() {
@@ -98,6 +112,7 @@ function startAcmeMock({ caCert, caKey, workDir }) {
   const authzs = new Map();
   const orders = new Map();
   const seenOrders = [];
+  const seenAccountCalls = [];
   let certPem = '';
 
   const base = () => `http://127.0.0.1:${server.address().port}`;
@@ -135,7 +150,21 @@ function startAcmeMock({ caCert, caKey, workDir }) {
         newOrder: `${base()}/new-order`, revokeCert: `${base()}/revoke`, keyChange: `${base()}/key-change` });
     }
     if (p === '/new-nonce') { res.writeHead(200); return res.end(); }
-    if (p === '/new-account') { await readBody(req); return json(res, 201, { status: 'valid' }, { Location: `${base()}/acct/1` }); }
+    if (p === '/new-account') {
+      // RFC 8555 §6.2: newAccount must embed the JWK and must not carry a kid.
+      // A client that reuses a stored kid here gets "No embedded JWK in JWS
+      // header" from a real CA, and silently signs nothing on a lenient mock.
+      let jws = {};
+      try { jws = JSON.parse((await readBody(req)) || '{}'); } catch { jws = {}; }
+      let head = {};
+      try { head = JSON.parse(Buffer.from(jws.protected || '', 'base64url').toString('utf8')); } catch { head = {}; }
+      if (!head.jwk || head.kid) {
+        return json(res, 400, { type: 'urn:ietf:params:acme:error:malformed',
+          detail: 'Unable to validate JWS :: No embedded JWK in JWS header' });
+      }
+      seenAccountCalls.push({ jwk: true, kid: !!head.kid });
+      return json(res, 201, { status: 'valid' }, { Location: `${base()}/acct/1` });
+    }
 
     if (p === '/new-order') {
       const payload = jwsPayload(JSON.parse((await readBody(req)) || '{}'));
@@ -157,6 +186,7 @@ function startAcmeMock({ caCert, caKey, workDir }) {
 
     let m = p.match(/^\/authz\/(.+)$/);
     if (m) {
+      if (!(await requireEmptyPayload(req, res))) return;
       const a = authzs.get(m[1]);
       if (!a) return json(res, 404, { type: 'urn:ietf:params:acme:error:malformed', detail: 'unknown authz' });
       return json(res, 200, authzBody(a));
@@ -178,7 +208,10 @@ function startAcmeMock({ caCert, caKey, workDir }) {
     }
 
     m = p.match(/^\/order\/(\d+)$/);
-    if (m) return json(res, 200, orderBody(Number(m[1])));
+    if (m) {
+      if (!(await requireEmptyPayload(req, res))) return;
+      return json(res, 200, orderBody(Number(m[1])));
+    }
 
     m = p.match(/^\/finalize\/(\d+)$/);
     if (m) {
@@ -197,13 +230,14 @@ function startAcmeMock({ caCert, caKey, workDir }) {
 
     m = p.match(/^\/cert\/(\d+)$/);
     if (m) {
+      if (!(await requireEmptyPayload(req, res))) return;
       res.writeHead(200, { 'Content-Type': 'application/pem-certificate-chain' });
       return res.end(certPem);
     }
     return json(res, 404, { type: 'urn:ietf:params:acme:error:malformed', detail: `mock acme: no route ${p}` });
   });
 
-  return { server, seenOrders };
+  return { server, seenOrders, seenAccountCalls };
 }
 
 // ---------------------------------------------------------------------- HTTP
@@ -262,7 +296,7 @@ try {
   const applied = await req('POST', '/api/v1/certificates/apply', {
     name: 'wildcard-app', domains: ['app.iman.us.ci', '*.app.iman.us.ci', 'www.example.test'],
     ca: 'letsencrypt', cadirurl: acmeDir, email: 'ops@example.test', algorithm: 'EC256',
-    dns_access_id: credId, skip_check: true, max_wait: 1, certificate_timeout: 20,
+    dns_access_id: credId, skip_check: true, force: true, max_wait: 1, certificate_timeout: 20,
   });
   check('issuance succeeds', applied.code === 0, `${applied.code} ${applied.message}`);
   const domains = applied.data?.domains || [];
@@ -272,6 +306,9 @@ try {
   check('newOrder sent the wildcard identifier intact', sent.includes('*.app.iman.us.ci'), JSON.stringify(acme.seenOrders));
   check('no duplicate identifiers were sent',
     acme.seenOrders.every((ids) => new Set(ids).size === ids.length), JSON.stringify(acme.seenOrders));
+  check('newAccount embeds a JWK and never a kid',
+    acme.seenAccountCalls.length > 0 && acme.seenAccountCalls.every((c) => c.jwk && !c.kid),
+    JSON.stringify(acme.seenAccountCalls));
   check('challenge records were cleaned up after issuance',
     cf.state.records.length === 0, JSON.stringify(cf.state.records));
 
@@ -279,7 +316,7 @@ try {
   const reused = await req('POST', '/api/v1/certificates/apply', {
     name: 'reused-authz', domains: ['www.example.test'],
     ca: 'letsencrypt', cadirurl: acmeDir, email: 'ops@example.test', algorithm: 'EC256',
-    dns_access_id: credId, skip_check: true, max_wait: 1, certificate_timeout: 20,
+    dns_access_id: credId, skip_check: true, force: true, max_wait: 1, certificate_timeout: 20,
   });
   check('already-valid authorization is skipped instead of failing',
     reused.code === 0, `${reused.code} ${reused.message}`);
@@ -288,7 +325,7 @@ try {
   const broken = await req('POST', '/api/v1/certificates/apply', {
     name: 'broken', domains: ['broken.example.test'],
     ca: 'letsencrypt', cadirurl: acmeDir, email: 'ops@example.test', algorithm: 'EC256',
-    dns_access_id: credId, skip_check: true, max_wait: 1, certificate_timeout: 20,
+    dns_access_id: credId, skip_check: true, force: true, max_wait: 1, certificate_timeout: 20,
   });
   check('failing challenge reports an error', broken.code !== 0, broken.raw.slice(0, 160));
   check('failing challenge message names the domain',

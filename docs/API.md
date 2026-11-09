@@ -82,10 +82,14 @@
 
 ```json
 { "name": "cloudflare-prod", "kind": "dns", "provider": "cloudflare",
-  "config": { "token": "..." } }
+  "config": { "api_key": "cf-...", "test_domain": "app.example.com", "zone": "example.com" } }
 ```
 
 `config` 中的密钥在列表接口返回为 `******`；更新时传回 `******` 会保留原值。
+
+Cloudflare 只使用 API token（字段 `api_key`，以 `Authorization: Bearer` 发送）。**account-owned 与 user-owned 两种 token 都支持**——判断依据是能否列出 zone，而不是 `/user/tokens/verify`：Cloudflare 对 account-owned token 在该 user 级端点上一律返回 `401 Invalid API Token`，因此该端点不能作为有效性判据。可选字段：`test_domain`（测试时真的写一条 TXT）、`zone` / `zone_id`（域名后缀推断不出 zone 时手动指定）、`account_id`（诊断时用于 `/accounts/{id}/tokens/verify`）。
+
+`POST /accesses/{id}/test` 返回 `detail.summary`（一行结论）、`detail.steps`（认证 / 列出 zone / 写入往返）、`detail.zones`（该凭据可见的 zone）与 `detail.write_test`；其中 `detail.steps` 会带上 Cloudflare 实际授予该 token 的 `permissions` 与 `dns_edit` 布尔值。
 
 ## 5. 通知渠道 / Notification channels (5)
 
