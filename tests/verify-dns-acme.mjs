@@ -306,6 +306,16 @@ try {
   check('newOrder sent the wildcard identifier intact', sent.includes('*.app.iman.us.ci'), JSON.stringify(acme.seenOrders));
   check('no duplicate identifiers were sent',
     acme.seenOrders.every((ids) => new Set(ids).size === ids.length), JSON.stringify(acme.seenOrders));
+
+  // The failure that came back from a real CA was "No embedded JWK in JWS
+  // header" *on the second issuance*: by then an account is stored with a kid,
+  // and that kid used to leak into the newAccount header. Assert the account
+  // really was stored, so the next applies exercise the reuse path rather than
+  // passing because every call happened to start from a blank slate.
+  const accounts = await req('GET', '/api/v1/acme/accounts');
+  const storedAccount = (accounts.data?.list || []).find((a) => a.ca === 'letsencrypt');
+  check('the account was persisted with a kid before the next issuance',
+    !!storedAccount && String(storedAccount.kid || '').length > 0, JSON.stringify(accounts.data));
   check('newAccount embeds a JWK and never a kid',
     acme.seenAccountCalls.length > 0 && acme.seenAccountCalls.every((c) => c.jwk && !c.kid),
     JSON.stringify(acme.seenAccountCalls));
@@ -332,6 +342,13 @@ try {
     String(broken.message || '').includes('broken.example.test'), String(broken.message));
   check('no TXT records survive a failed issuance',
     cf.state.records.length === 0, JSON.stringify(cf.state.records));
+
+  // Three issuances ran, the second and third against the stored account, so a
+  // header that reused the stored kid would have been caught here — this is the
+  // regression the real CA reported.
+  check('all three issuances signed newAccount with a JWK, not the stored kid',
+    acme.seenAccountCalls.length >= 3 && acme.seenAccountCalls.every((c) => c.jwk && !c.kid),
+    JSON.stringify(acme.seenAccountCalls));
 
   await req('DELETE', `/api/v1/accesses/${credId}`);
 } finally {

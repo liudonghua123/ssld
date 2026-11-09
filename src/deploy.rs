@@ -359,6 +359,23 @@ fn deploy_api_spec(target: &str) -> (&'static str, &'static str, &'static str) {
     }
 }
 
+/// Which credential field carries the identifier and which the secret, taken
+/// from the fields the host provider declares — the same order the console
+/// renders them in. Resolving this by name (as the signed layer used to) sent
+/// e.g. Alibaba's `access_key_id` twice and never the secret.
+fn deploy_creds(family: &str, config: &Value) -> cloud::Creds {
+    let fields = crate::providers::HOST_PROVIDERS.iter()
+        .find(|(id, _, _)| *id == family).map(|(_, _, f)| *f).unwrap_or("");
+    let keys: Vec<&str> = fields.split(',').map(str::trim).filter(|k| !k.is_empty()).collect();
+    let get = |k: &str| config.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    cloud::Creds {
+        id: keys.first().map(|k| get(k)).unwrap_or_default(),
+        secret: keys.get(1).map(|k| get(k)).unwrap_or_default(),
+        header: get("header_name"),
+        secret_header: String::new(),
+    }
+}
+
 async fn cloud_deploy(core: &Shared, access: &Access, target: &str, params: &Value, payload: &Value) -> Result<Value> {
     let (default_endpoint, style, action) = deploy_api_spec(target);
     let override_url = c(&Some(access.clone()), "endpoint", "");
@@ -371,8 +388,9 @@ async fn cloud_deploy(core: &Shared, access: &Access, target: &str, params: &Val
     for key in ["domain", "region", "bucket", "site_id", "cert_id", "resource_type"] {
         obj.insert(key.into(), json!(p(params, key, "")));
     }
+    let creds = deploy_creds(&access.provider, &access.config);
     cloud::call(core, &endpoint, match style { "tc3" => AuthStyle::Tc3, "sigv4" => AuthStyle::AwsSigV4, "hmac_sha1" => AuthStyle::HmacSha1Query, "api_key" => AuthStyle::ApiKeyHeader, _ => AuthStyle::Bearer },
-        &access.config, "POST", action, body, flag(&access.config, "ignore_ssl")).await
+        &creds, &access.config, "POST", action, body, flag(&access.config, "ignore_ssl")).await
 }
 
 pub async fn test_access(core: &Shared, access: &Access) -> Result<Value> {

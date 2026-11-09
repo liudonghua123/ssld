@@ -16,7 +16,7 @@
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/health` | 服务状态、版本、启动时间、调度器/MCP/Webhook 开关 |
+| GET | `/health` | 服务状态、版本、构建戳（`build.commit` / `build.built_at`）、启动时间、调度器/MCP/Webhook 开关 |
 | GET | `/endpoints` | 返回 `{count, endpoints[]}` |
 | GET | `/capabilities` | 全部能力注册表：CA、DNS/主机/部署目标、算法、事件、节点类型、导入导出格式等 |
 | GET | `/overview` | 首页聚合：证书分桶、健康分、KPI、推荐动作、近期运行与事件 |
@@ -90,6 +90,22 @@
 Cloudflare 只使用 API token（字段 `api_key`，以 `Authorization: Bearer` 发送）。**account-owned 与 user-owned 两种 token 都支持**——判断依据是能否列出 zone，而不是 `/user/tokens/verify`：Cloudflare 对 account-owned token 在该 user 级端点上一律返回 `401 Invalid API Token`，因此该端点不能作为有效性判据。可选字段：`test_domain`（测试时真的写一条 TXT）、`zone` / `zone_id`（域名后缀推断不出 zone 时手动指定）、`account_id`（诊断时用于 `/accounts/{id}/tokens/verify`）。
 
 `POST /accesses/{id}/test` 返回 `detail.summary`（一行结论）、`detail.steps`（认证 / 列出 zone / 写入往返）、`detail.zones`（该凭据可见的 zone）与 `detail.write_test`；其中 `detail.steps` 会带上 Cloudflare 实际授予该 token 的 `permissions` 与 `dns_edit` 布尔值。
+
+### DNS provider 能力分级
+
+`GET /capabilities` 的 `dns_providers[]` 带 `support` 与 `note`，取值由适配器表本身决定，不是人工标注：
+
+| support | 含义 | provider |
+| --- | --- | --- |
+| `native` | 原生实现 | cloudflare、webhook、acmedns |
+| `signed` | 通用签名层能完成鉴权 | aliyun、tencentcloud、godaddy、ns1、namedotcom、spaceship、gcore、bunny、rainyun |
+| `unsupported` | 该家的鉴权方式通用签名层无法产生，`note` 说明原因与替代路径 | huaweicloud、baidu、volcengine、jdcloud、aws、azure、westcn、btdomain、cloudns、namesilo、namecheap、constellix |
+
+`signed` 类严格按凭据里**声明的字段**取用，不做名字猜测：aliyun `access_key_id`/`access_key_secret`；tencentcloud `secret_id`/`secret_key`；godaddy `api_key`/`api_secret`（`Authorization: sso-key`）；ns1 `api_key`（`X-NSONE-Key`）；namedotcom `username`/`api_token`（Basic）；spaceship `api_key`/`api_secret`（`X-Api-Key` + `X-Api-Secret`）；gcore `api_token`（`Authorization: APIKey`）；bunny `api_key`（`AccessKey`）；rainyun `api_key`（`x-api-key`）。字段与适配器表的一致性由单测 `every_signed_provider_consumes_exactly_what_it_declares` 锁定，两者一旦漂移测试即失败。
+
+所有 DNS 凭据都认两个可选字段：`test_domain`（测试时真的写一条 TXT 再删除）与 `zone`（直接指定 zone，省掉后缀推断；`signed` 类用它决定发给厂商的 `Domain` / `SubDomain`）。
+
+`unsupported` 的 provider 在**凭据测试和签发两步都会直接返回原因**，不会先发一个必然 401 的请求再把 401 当成凭据问题报出来。替代路径：改用 `webhook`（自定义 DNS 适配器），或给 `_acme-challenge` 加一条 CNAME 指向 acme-dns。
 
 ## 5. 通知渠道 / Notification channels (5)
 

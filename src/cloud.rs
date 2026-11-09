@@ -21,13 +21,29 @@ pub fn hash_hex(data: &[u8]) -> String { hex::encode(Sha256::digest(data)) }
 pub fn base64_std(data: &[u8]) -> String { base64::engine::general_purpose::STANDARD.encode(data) }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum AuthStyle { Bearer, Basic, ApiKeyHeader, HmacSha1Query, Tc3, AwsSigV4 }
+pub enum AuthStyle {
+    Bearer,
+    Basic,
+    ApiKeyHeader,
+    /// Two headers: the identifier in `header`, the secret in `secret_header`.
+    ApiKeyPair,
+    /// `Authorization: APIKey <secret>`.
+    ApiKeyBearer,
+    /// `Authorization: sso-key <id>:<secret>`.
+    SsoKey,
+    HmacSha1Query,
+    Tc3,
+    AwsSigV4,
+}
 
 pub fn style(name: &str) -> AuthStyle {
     match name {
         "bearer" => AuthStyle::Bearer,
         "basic" => AuthStyle::Basic,
         "api_key" => AuthStyle::ApiKeyHeader,
+        "api_key_pair" => AuthStyle::ApiKeyPair,
+        "api_key_bearer" => AuthStyle::ApiKeyBearer,
+        "sso_key" => AuthStyle::SsoKey,
         "hmac_sha1" => AuthStyle::HmacSha1Query,
         "tc3" => AuthStyle::Tc3,
         "sigv4" => AuthStyle::AwsSigV4,
@@ -35,16 +51,39 @@ pub fn style(name: &str) -> AuthStyle {
     }
 }
 
-fn strings(config: &Value, keys: &[&str]) -> Vec<String> {
-    keys.iter().filter_map(|k| config.get(k).and_then(|v| v.as_str()).map(str::to_string)).collect()
+/// The two halves of a provider credential, resolved by the adapter from the
+/// fields that provider declares.
+///
+/// This used to be derived by scanning the config for anything whose *name*
+/// looked like a secret. That guess is why `namecheap`'s `api_key` never
+/// reached the request (it matched the identifier list first) and why
+/// `godaddy` sent its secret to the wrong header: a field name is not proof of
+/// its role. The adapter knows the provider, so it passes the mapping in.
+#[derive(Clone, Debug, Default)]
+pub struct Creds {
+    pub id: String,
+    pub secret: String,
+    /// Header carrying the key for `ApiKeyHeader` / `ApiKeyPair`.
+    pub header: String,
+    /// Second header for `ApiKeyPair`.
+    pub secret_header: String,
+}
+
+impl Creds {
+    fn with_header(mut self, header: &str) -> Self {
+        if self.header.is_empty() { self.header = header.into(); }
+        self
+    }
 }
 
 /// Execute a signed provider call. `params` are merged into query/body as the
 /// vendor expects. Returns parsed JSON when possible, otherwise a text wrapper.
+#[allow(clippy::too_many_arguments)]
 pub async fn call(
     core: &Shared,
     endpoint: &str,
     auth: AuthStyle,
+    creds: &Creds,
     config: &Value,
     method: &str,
     action: &str,
@@ -59,12 +98,8 @@ pub async fn call(
     let mut headers: Vec<(String, String)> = vec![("Accept".into(), "application/json".into())];
     let mut body = String::new();
 
-    let id_keys = ["access_key_id", "access_key", "secret_id", "client_id", "username", "api_user", "api_key", "auth_id", "account_id"];
-    let secret_keys = ["access_key_secret", "secret_key", "client_secret", "password", "api_secret", "api_token", "auth_password", "secret_access_key"];
-    let ids = strings(config, &id_keys);
-    let secrets = strings(config, &secret_keys);
-    let ak = ids.first().cloned().unwrap_or_default();
-    let sk = secrets.first().cloned().unwrap_or_default();
+    let ak = creds.id.trim().to_string();
+    let sk = creds.secret.trim().to_string();
 
     let obj = params.as_object().cloned().unwrap_or_default();
     match auth {
@@ -76,8 +111,21 @@ pub async fn call(
             headers.push(("Authorization".into(), format!("Basic {token}")));
         }
         AuthStyle::ApiKeyHeader => {
-            let name = config.get("header_name").and_then(|v| v.as_str()).unwrap_or("X-Api-Key");
-            headers.push((name.into(), if sk.is_empty() { ak.clone() } else { sk.clone() }));
+            let creds = creds.clone().with_header("X-Api-Key");
+            let value = if sk.is_empty() { ak.clone() } else { sk.clone() };
+            headers.push((creds.header, value));
+        }
+        AuthStyle::ApiKeyPair => {
+            let creds = creds.clone().with_header("X-Api-Key");
+            let secret_header = if creds.secret_header.is_empty() { "X-Api-Secret".to_string() } else { creds.secret_header };
+            headers.push((creds.header, ak.clone()));
+            headers.push((secret_header, sk.clone()));
+        }
+        AuthStyle::ApiKeyBearer => {
+            headers.push(("Authorization".into(), format!("APIKey {sk}")));
+        }
+        AuthStyle::SsoKey => {
+            headers.push(("Authorization".into(), format!("sso-key {ak}:{sk}")));
         }
         AuthStyle::HmacSha1Query => {
             let mut q: Vec<(String, String)> = vec![

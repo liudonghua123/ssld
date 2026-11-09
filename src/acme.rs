@@ -101,14 +101,19 @@ impl<'a> Acme<'a> {
         Ok(nonce)
     }
 
-/// Signed POST-as-GET / POST. Returns status, headers and body.
-async fn post(&mut self, url: &str, payload: Value) -> Result<(u16, reqwest::header::HeaderMap, Vec<u8>)> {
+/// One signed request. `as_jwk` chooses the authentication half of the header:
+/// `true` embeds the account public key, `false` uses the account `kid`.
+///
+/// Returns status, headers and body; non-2xx is left to the caller because the
+/// right recovery differs per endpoint (a stale `replaces` is droppable, a
+/// rejected account is not).
+async fn send(&mut self, url: &str, payload: Value, as_jwk: bool) -> Result<(u16, reqwest::header::HeaderMap, Vec<u8>)> {
     // A stale nonce is the most common transient ACME failure, and a retry with
     // a fresh one always succeeds, so do it once instead of surfacing the 400.
     for attempt in 0..2 {
         if self.nonce.is_empty() { self.fresh_nonce().await?; }
-        let kid = if self.kid.is_empty() { None } else { Some(self.kid.as_str()) };
-        let jws = self.key.sign(&json!({"alg":"ES256"}), &payload, kid, &self.nonce, url)?;
+        let kid = if as_jwk || self.kid.is_empty() { None } else { Some(self.kid.clone()) };
+        let jws = self.key.sign(&json!({"alg":"ES256"}), &payload, kid.as_deref(), &self.nonce, url)?;
         let resp = self.client.post(url)
             .header("Content-Type", "application/jose+json")
             .body(serde_json::to_vec(&jws)?).send().await?;
@@ -123,6 +128,23 @@ async fn post(&mut self, url: &str, payload: Value) -> Result<(u16, reqwest::hea
         return Ok((status, headers, body));
     }
     unreachable!("the retry loop above always returns")
+}
+
+/// Signed POST-as-GET / POST authenticated with the account `kid`.
+async fn post(&mut self, url: &str, payload: Value) -> Result<(u16, reqwest::header::HeaderMap, Vec<u8>)> {
+    self.send(url, payload, false).await
+}
+
+/// POST authenticated with the embedded account JWK instead of a `kid`.
+///
+/// `newAccount` is the only endpoint RFC 8555 §6.2 defines this way. It is a
+/// separate entry point rather than a flag so the invariant is structural: this
+/// request never reads `self.kid`. That matters because `Acme::new` fills `kid`
+/// from the stored account, so after the first successful registration *every*
+/// later issuance would otherwise send `kid` on `newAccount` and be answered
+/// with `400 malformed :: No embedded JWK in JWS header`.
+async fn post_jwk(&mut self, url: &str, payload: Value) -> Result<(u16, reqwest::header::HeaderMap, Vec<u8>)> {
+    self.send(url, payload, true).await
 }
 
 /// POST-as-GET. Non-2xx responses become errors that carry the ACME problem
@@ -167,18 +189,28 @@ async fn get(&mut self, url: &str) -> Result<Value> {
             let binding = self.eab_jws(&eab.kid, &eab.hmac_encoded, &url)?;
             payload.as_object_mut().unwrap().insert("externalAccountBinding".into(), binding);
         }
-        // RFC 8555 §6.2 / §7.3: `newAccount` is the one request that must carry
-        // an embedded JWK and no `kid`. Loading a stored account sets self.kid,
-        // so clear it for this call — otherwise the CA answers "No embedded JWK
-        // in JWS header", which is what broke every issuance after the first.
-        // The call stays idempotent: the CA returns the existing account when
-        // the key is already registered.
-        let saved_kid = std::mem::take(&mut self.kid);
-        let posted = self.post(&url, payload).await;
-        self.kid = saved_kid;
-        let (status, headers, body) = posted?;
+        // RFC 8555 §6.2 / §7.3: `newAccount` must carry an embedded JWK and no
+        // `kid`. `post_jwk` enforces that by construction, so a stored account
+        // can never leak its `kid` into this request. The call stays idempotent:
+        // the CA returns the existing account when the key is already registered.
+        let (status, headers, body) = self.post_jwk(&url, payload).await?;
         if status >= 300 {
-            return Err(AppError::bad_gateway(format!("ACME account registration failed ({status}): {}", String::from_utf8_lossy(&body))));
+            let raw = String::from_utf8_lossy(&body).to_string();
+            let low = raw.to_lowercase();
+            let hint = if low.contains("jwk") || low.contains("jws") {
+                " — the request was signed with an embedded JWK and no kid, exactly as RFC 8555 §6.2 \
+                 requires, so the CA is objecting to the key itself or to the binding it is wrapped in"
+            } else if low.contains("external account") || low.contains("eab") {
+                " — check the EAB kid and HMAC key belong to this CA; the HMAC key is the base64url \
+                 value the CA issued, not its hex spelling"
+            } else if status == 400 && low.contains("contact") {
+                " — the contact address was refused; some CAs reject free-mail domains or addresses \
+                 already bound to another account"
+            } else {
+                ""
+            };
+            return Err(AppError::bad_gateway(format!(
+                "ACME account registration failed ({status}): {raw}{hint}")));
         }
         let kid = headers.get("location").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
         self.kid = kid.clone();

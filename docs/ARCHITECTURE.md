@@ -129,6 +129,24 @@ apply_certificate
 - POST-as-GET 的 `payload` 必须是空字符串（base64url 编码零字节），序列化 `null` 会得到 `bnVsbA`，CA 返回 `400 Invalid status value`。
 - `newAccount` 是唯一必须内嵌 `jwk`、且不能携带 `kid` 的请求；复用已存账户时若带上 `kid`，CA 返回 `No embedded JWK in JWS header`，导致首次之后的每次签发都失败。
 
+第二条不再靠「调用前临时清空 `self.kid`」来保证，而是结构性的：`Acme::send()` 用 `as_jwk` 决定头部形态，`register()` 只走 `post_jwk()`，该函数**永远不读 `self.kid`**。这样「第一次签发成功、之后全挂」这种状态相关的回归无法再被后续改动重新引入。`tests/verify-dns-acme.mjs` 里对应的断言不是「至少有一次内嵌 JWK」，而是「账户已落库且带 kid 之后再跑两次，三次 newAccount 全部内嵌 JWK」。
+
+二进制带构建戳（`build.rs` 写入 `SSLD_COMMIT` / `SSLD_BUILT_AT`，经 `GET /api/v1/health` 的 `build` 字段暴露）。`1.0.0` 对每次构建都相同，没有构建戳时「跑的是旧二进制」与「修复无效」无法区分——上一轮的复报正是这种情况。
+
+---
+
+## DNS provider 的三类适配器
+
+| 类 | 实现 | provider |
+| --- | --- | --- |
+| `native` | 专用代码 | cloudflare（zone 探测、能力诊断、API 侧传播确认）、webhook（模板渲染）、acmedns |
+| `signed` | `cloud.rs` 签名层 + `dns.rs` 的 `DNS_APIS` 表 | aliyun、tencentcloud、godaddy、ns1、namedotcom、spaceship、gcore、bunny、rainyun |
+| `unsupported` | 不实现，直接给原因 | huaweicloud、baidu、volcengine、jdcloud、aws、azure、westcn、btdomain、cloudns、namesilo、namecheap、constellix |
+
+`DNS_APIS` 是**唯一**把「凭据表单声明的字段」和「代码实际读的字段」绑在一起的地方：每个 provider 显式声明 `id_field` / `secret_field` / 头部名 / 额外参数。以前签名层靠字段名扫描猜哪个值是密钥，结果 `namecheap` 的 `api_key` 被当成 identifier（密码位为空），`godaddy` 的密钥进了错误的头。猜名字的写法删掉后，`every_signed_provider_consumes_exactly_what_it_declares` 用单测锁住两边一致。
+
+`unsupported` 不是「没做」，而是「做了也一定是错的」：这些厂商的鉴权要么是自家 HMAC 方案（Huawei、Baidu、Volcengine、JD、Constellix）、要么需要先换 OAuth token（Azure）、要么是 XML/表单而不是 JSON（Route 53、NameSilo、West.cn）、要么语义危险（Namecheap 的 `setHosts` 会用给定记录覆盖整区）。宁可明确报错并指向 webhook / acme-dns，也不发一个必然 401 的请求，把「适配器不支持」伪装成「你的密钥不对」。
+
 ---
 
 ## 工作流与调度

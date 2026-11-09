@@ -32,33 +32,133 @@ fn bool_cfg(access: &Access, key: &str) -> bool {
     }
 }
 
-/// (provider, endpoint, auth style, present action, cleanup action)
-fn api_spec(provider: &str) -> (&'static str, &'static str, &'static str, &'static str, &'static str) {
+/// How one DNS provider is called: where, with which signature, which
+/// credential field plays which role, and what the vendor additionally needs.
+///
+/// The credential fields named here are the same strings the provider declares
+/// in `providers::DNS_PROVIDERS`, and the guard test at the bottom of this file
+/// fails if the two ever drift apart. They did drift: `btdomain` declared
+/// `base_url`, which nothing read, and the old adapter resolved signing keys by
+/// scanning for field names that *looked* secret — so `namecheap`'s `api_key`
+/// was taken as the identifier and sent with an empty password.
+pub struct DnsApi {
+    pub endpoint: &'static str,
+    pub style: &'static str,
+    pub present: &'static str,
+    pub cleanup: &'static str,
+    pub id_field: &'static str,
+    pub secret_field: &'static str,
+    /// Header for `api_key`, or the first header for `api_key_pair`.
+    pub header: &'static str,
+    /// Second header for `api_key_pair`.
+    pub secret_header: &'static str,
+    /// Extra parameters the vendor requires in the request body.
+    pub extra: &'static [(&'static str, &'static str)],
+    /// Set when the generic signer cannot produce this vendor's authentication.
+    /// Carrying the reason here is what turns a mystery 401 into an actionable
+    /// message, and it is why the console can label the provider honestly.
+    pub unsupported: Option<&'static str>,
+}
+
+const fn api(endpoint: &'static str, style: &'static str, present: &'static str, cleanup: &'static str,
+             id_field: &'static str, secret_field: &'static str) -> DnsApi {
+    DnsApi { endpoint, style, present, cleanup, id_field, secret_field,
+        header: "", secret_header: "", extra: &[], unsupported: None }
+}
+
+const fn api_h(endpoint: &'static str, style: &'static str, present: &'static str, cleanup: &'static str,
+               id_field: &'static str, secret_field: &'static str, header: &'static str) -> DnsApi {
+    DnsApi { endpoint, style, present, cleanup, id_field, secret_field,
+        header, secret_header: "", extra: &[], unsupported: None }
+}
+
+const fn api_p(endpoint: &'static str, style: &'static str, present: &'static str, cleanup: &'static str,
+               id_field: &'static str, secret_field: &'static str, header: &'static str, secret_header: &'static str) -> DnsApi {
+    DnsApi { endpoint, style, present, cleanup, id_field, secret_field,
+        header, secret_header, extra: &[], unsupported: None }
+}
+
+/// A provider whose authentication the generic signer cannot produce.
+const fn unsupported(reason: &'static str) -> DnsApi {
+    DnsApi { endpoint: "", style: "", present: "", cleanup: "", id_field: "", secret_field: "",
+        header: "", secret_header: "", extra: &[], unsupported: Some(reason) }
+}
+
+/// DNSPod requires a record line on creation; the value is the account default.
+const RECORD_LINE: &[(&str, &str)] = &[("RecordLine", "默认")];
+
+const DNS_APIS: &[(&str, DnsApi)] = &[
+    // RPC style providers. Alibaba Cloud DNS is the signature this adapter was
+    // written for, so it stays on the signed path.
+    ("aliyun", api("https://alidns.aliyuncs.com/", "hmac_sha1",
+        "AddDomainRecord", "DeleteSubDomainRecords", "access_key_id", "access_key_secret")),
+    ("tencentcloud", DnsApi {
+        endpoint: "https://dnspod.tencentcloudapi.com/", style: "tc3",
+        present: "CreateRecord", cleanup: "DeleteRecord",
+        id_field: "secret_id", secret_field: "secret_key",
+        header: "", secret_header: "", extra: RECORD_LINE, unsupported: None }),
+    ("godaddy", api("https://api.godaddy.com/v1/domains/", "sso_key",
+        "records", "records", "api_key", "api_secret")),
+    ("ns1", api_h("https://api.nsone.net/v1/zones/", "api_key",
+        "records", "records", "api_key", "", "X-NSONE-Key")),
+    ("namedotcom", api("https://api.name.com/v4/domains/", "basic",
+        "records", "records", "username", "api_token")),
+    ("spaceship", api_p("https://spaceship.dev/api/v1/dns/", "api_key_pair",
+        "records", "records", "api_key", "api_secret", "X-Api-Key", "X-Api-Secret")),
+    ("gcore", api("https://api.gcore.com/dns/v2/zones/", "api_key_bearer",
+        "rrsets", "rrsets", "", "api_token")),
+    ("bunny", api_h("https://api.bunny.net/dnszone/", "api_key",
+        "records", "records", "api_key", "", "AccessKey")),
+    ("rainyun", api_h("https://api.rainyun.cc/v1/dns/", "api_key",
+        "records", "records", "api_key", "", "x-api-key")),
+    ("westcn", unsupported("West.cn's v2 DNS API takes a form-encoded body rather than the signed \
+        DELETE this adapter sends; use the custom webhook DNS adapter")),
+    ("btdomain", unsupported("BaoTa's DNS plugin API is panel-specific and documents no stable auth \
+        contract; use the custom webhook DNS adapter")),
+    ("cloudns", unsupported("ClouDNS authenticates with auth-id and auth-password \
+        query parameters and answers in its own envelope; use the custom webhook DNS adapter")),
+    ("namesilo", unsupported("NameSilo takes the key as a query parameter and answers in XML; \
+        use the custom webhook DNS adapter")),
+    ("namecheap", unsupported("Namecheap's setHosts replaces every record in the zone with the \
+        ones it is given, so a DNS-01 write would erase the rest of the zone")),
+    ("constellix", unsupported("Constellix requires HMAC-signed requests; use the custom webhook \
+        DNS adapter")),
+    ("huaweicloud", unsupported("Huawei Cloud DNS needs SDK-HMAC-SHA256 request signing and a zone \
+        id; use the custom webhook DNS adapter")),
+    ("baidu", unsupported("Baidu Cloud DNS needs its bce-auth-v1 signature; use the custom webhook \
+        DNS adapter")),
+    ("volcengine", unsupported("Volcengine signs with its own service-and-region HMAC scheme; use \
+        the custom webhook DNS adapter")),
+    ("jdcloud", unsupported("JD Cloud signs with its own scheme; use the custom webhook DNS adapter")),
+    ("aws", unsupported("Route 53 exposes a signed XML query API, not the JSON body this adapter \
+        sends; use the custom webhook DNS adapter")),
+    ("azure", unsupported("Azure DNS needs an OAuth2 client-credentials token exchanged at \
+        login.microsoftonline.com; use the custom webhook DNS adapter")),
+];
+
+/// The per-provider table. A provider missing from here is not reachable with
+/// the generic adapter and says so, instead of sending a request that can only
+/// come back 401.
+fn dns_api(provider: &str) -> Option<&'static DnsApi> {
+    DNS_APIS.iter().find(|(id, _)| *id == provider).map(|(_, api)| api)
+}
+
+/// Which of the three adapter classes a provider uses: the native implementations,
+/// the generic signed table, or nothing that works.
+pub fn dns_support(provider: &str) -> &'static str {
     match provider {
-        "aliyun" => ("https://alidns.aliyuncs.com/", "hmac_sha1", "AddDomainRecord", "DeleteSubDomainRecords", "DomainName"),
-        "tencentcloud" | "edgeone" => ("https://dnspod.tencentcloudapi.com/", "tc3", "CreateRecord", "DeleteRecord", "Domain"),
-        "huaweicloud" => ("https://dns.myhuaweicloud.com/", "api_key", "CreateRecordSet", "DeleteRecordSet", "zone_id"),
-        "baidu" => ("https://bcd.baidubce.com/", "hmac_sha1", "CreateRecord", "DeleteRecord", "DomainName"),
-        "volcengine" => ("https://open.volcengineapi.com/", "sigv4", "CreateRecord", "DeleteRecord", "Domain"),
-        "jdcloud" => ("https://dns.jdcloud-api.com/", "hmac_sha1", "CreateRecord", "DeleteRecord", "DomainName"),
-        "aws" => ("https://route53.amazonaws.com/2013-04-01/hostedzone/", "sigv4", "ChangeResourceRecordSets", "ChangeResourceRecordSets", "HostedZoneId"),
-        "azure" => ("https://management.azure.com/", "bearer", "RecordSets", "RecordSets", "zone"),
-        "cloudflare" => ("https://api.cloudflare.com/client/v4/", "bearer", "zones", "zones", "name"),
-        "godaddy" => ("https://api.godaddy.com/v1/domains/", "api_key", "records", "records", "domain"),
-        "namecheap" => ("https://api.namecheap.com/xml.response", "basic", "setHosts", "setHosts", "SLD"),
-        "ns1" => ("https://api.nsone.net/v1/zones/", "api_key", "records", "records", "zone"),
-        "cloudns" => ("https://api.cloudns.net/dns/", "basic", "add-record", "delete-record", "domain-name"),
-        "namesilo" => ("https://www.namesilo.com/api/", "api_key", "dnsAddRecord", "dnsDeleteRecord", "domain"),
-        "namedotcom" => ("https://api.name.com/v4/domains/", "basic", "records", "records", "domainName"),
-        "constellix" => ("https://api.constellix.com/v1/", "api_key", "records", "records", "domain"),
-        "spaceship" => ("https://spaceship.dev/api/v1/dns/", "api_key", "records", "records", "domain"),
-        "gcore" => ("https://api.gcore.com/dns/v2/zones/", "bearer", "rrsets", "rrsets", "zone"),
-        "bunny" => ("https://api.bunny.net/dnszone/", "api_key", "records", "records", "zone"),
-        "rainyun" => ("https://api.rainyun.cc/v1/dns/", "api_key", "records", "records", "domain"),
-        "westcn" => ("https://api.west.cn/API/v2/dns/", "basic", "add", "delete", "domain"),
-        "btdomain" => ("", "api_key", "add", "del", "domain"),
-        _ => ("", "bearer", "present", "cleanup", "domain"),
+        "cloudflare" | "webhook" | "acmedns" => "native",
+        p => match dns_api(p) {
+            Some(api) if api.unsupported.is_some() => "unsupported",
+            Some(_) => "signed",
+            None => "unsupported",
+        },
     }
+}
+
+/// Why a provider cannot be used, for the console and for error messages.
+pub fn dns_support_note(provider: &str) -> Option<&'static str> {
+    dns_api(provider).and_then(|api| api.unsupported)
 }
 
 /// Second-level registries that behave like a TLD, so `b.example.co.uk` must
@@ -76,6 +176,24 @@ const MULTI_LABEL_SUFFIXES: &[&str] = &[
     "gb.net", "uk.net", "us.net", "hu.net", "se.net", "in.net", "za.net",
 ];
 
+/// Split a record name into the zone and the subdomain the vendor expects.
+///
+/// A `zone` override in the credential wins over the suffix table: providers
+/// that manage several zones per account (or a suffix the table does not know)
+/// would otherwise get the wrong `DomainName`/`RR` pair, and the write would
+/// land in a zone that isn't there.
+fn split_zone(fqdn: &str, zone_override: &str) -> (String, String) {
+    let name = fqdn.trim_end_matches('.').to_lowercase();
+    let wanted = zone_override.trim().trim_end_matches('.').to_lowercase();
+    if !wanted.is_empty() && (name == wanted || name.ends_with(&format!(".{wanted}"))) {
+        let sub = name.strip_suffix(&format!(".{wanted}")).unwrap_or("@").to_string();
+        return (wanted, if sub.is_empty() { "@".into() } else { sub });
+    }
+    let root = root_domain(&name);
+    let sub = name.strip_suffix(&format!(".{root}")).unwrap_or(&name).to_string();
+    (root, if sub.is_empty() { "@".into() } else { sub })
+}
+
 fn root_domain(fqdn: &str) -> String {
     let parts: Vec<&str> = fqdn.trim_end_matches('.').split('.').filter(|p| !p.is_empty()).collect();
     if parts.len() <= 2 { return parts.join("."); }
@@ -83,12 +201,6 @@ fn root_domain(fqdn: &str) -> String {
         return parts[parts.len() - 3..].join(".");
     }
     parts[parts.len() - 2..].join(".")
-}
-
-fn sub_domain(fqdn: &str) -> String {
-    let root = root_domain(fqdn);
-    fqdn.trim_end_matches('.').strip_suffix(&format!(".{root}"))
-        .unwrap_or(fqdn.trim_end_matches('.')).to_string()
 }
 
 // ---- Cloudflare ----------------------------------------------------------
@@ -462,25 +574,60 @@ pub async fn set_record(core: &Shared, access: &Access, domain: &str, token: &st
             }
         }
         _ => {
-            let (default_endpoint, style_name, present_action, cleanup_action, _root_key) = api_spec(provider);
-            let endpoint = {
-                let override_url = cfg_str(access, "endpoint", "");
-                if override_url.is_empty() { default_endpoint.to_string() } else { override_url }
-            };
-            if endpoint.is_empty() {
-                return Err(AppError::bad_gateway(format!(
-                    "{provider} DNS requires either an `endpoint` in the credential config or the webhook DNS adapter")));
+            let api = dns_api(provider).ok_or_else(|| AppError::bad_request(format!(
+                "`{provider}` is not a DNS provider this build can write to. Use the custom webhook \
+                 DNS adapter, or point a CNAME for _acme-challenge at an acme-dns account")))?;
+            if let Some(reason) = api.unsupported {
+                return Err(AppError::bad_request(format!("{provider}: {reason}")));
             }
-            let act = if action == "present" { present_action } else { cleanup_action };
-            let params = json!({
-                "DomainName": root_domain(&fqdn), "Domain": root_domain(&fqdn), "domain": root_domain(&fqdn),
-                "RR": sub_domain(&fqdn), "SubDomain": sub_domain(&fqdn), "Subdomain": sub_domain(&fqdn),
+            // The endpoint may live in the credential: panels such as BaoTa are
+            // self-hosted, and `base_url` is what their provider entry declares.
+            let endpoint = {
+                let supplied = cfg_str(access, "endpoint", "");
+                if supplied.trim().is_empty() { cfg_str(access, "base_url", "") } else { supplied }
+            };
+            let endpoint = if endpoint.trim().is_empty() { api.endpoint.to_string() } else { endpoint };
+            if endpoint.trim().is_empty() {
+                return Err(AppError::bad_request(format!(
+                    "{provider} needs the address of its API in the credential's Base URL field")));
+            }
+
+            let creds = cloud::Creds {
+                id: cfg_str(access, api.id_field, ""),
+                secret: if api.secret_field.is_empty() { String::new() } else { cfg_str(access, api.secret_field, "") },
+                header: cfg_str(access, "header_name", api.header),
+                secret_header: api.secret_header.to_string(),
+            };
+            if !api.id_field.is_empty() && creds.id.trim().is_empty() {
+                return Err(AppError::bad_request(format!(
+                    "{provider} credential is missing `{}`", api.id_field)));
+            }
+            if !api.secret_field.is_empty() && creds.secret.trim().is_empty() {
+                return Err(AppError::bad_request(format!(
+                    "{provider} credential is missing `{}`", api.secret_field)));
+            }
+
+            let (zone, sub) = split_zone(&fqdn, &cfg_str(access, "zone", ""));
+            let act = if action == "present" { api.present } else { api.cleanup };
+            let mut params = json!({
+                "DomainName": zone, "Domain": zone, "domain": zone,
+                "RR": sub, "SubDomain": sub, "Subdomain": sub,
                 "Type": "TXT", "RecordType": "TXT", "Value": if action == "present" { &value } else { "" },
                 "value": value, "name": fqdn.trim_end_matches('.'), "content": value,
                 "TTL": 60, "ttl": 60, "Action": act
             });
-            let method = if action == "cleanup" && !matches!(cloud::style(style_name), AuthStyle::Tc3 | AuthStyle::AwsSigV4) { "DELETE" } else { "POST" };
-            cloud::call(core, &endpoint, cloud::style(style_name), &access.config, method, act, params, bool_cfg(access, "ignore_ssl")).await?
+            if let Some(obj) = params.as_object_mut() {
+                for (k, v) in api.extra {
+                    obj.insert((*k).to_string(), json!(v));
+                }
+            }
+            // Providers whose cleanup action takes the whole record (rather than
+            // a name and a value) are addressed by POST; the rest take DELETE.
+            let style = cloud::style(api.style);
+            let method = if action == "cleanup"
+                && !matches!(style, AuthStyle::Tc3 | AuthStyle::AwsSigV4) { "DELETE" } else { "POST" };
+            cloud::call(core, &endpoint, style, &creds, &access.config, method, act, params,
+                bool_cfg(access, "ignore_ssl")).await?
         }
     };
     Ok(json!({ "challenge": base, "result": result }))
@@ -495,6 +642,11 @@ pub async fn set_record(core: &Shared, access: &Access, domain: &str, token: &st
 /// domain is not a failure — it is reported as a skipped step.
 pub async fn test_access(core: &Shared, access: &Access) -> Result<Value> {
     let provider = access.provider.as_str();
+    // A provider no adapter can sign for fails at the first write anyway; say
+    // so here, where the operator is asking, instead of after an issuance.
+    if let Some(reason) = dns_support_note(provider) {
+        return Err(AppError::bad_request(format!("{provider}: {reason}")));
+    }
     let mut steps: Vec<Value> = Vec::new();
     let mut summary: Vec<String> = Vec::new();
     let mut visible_zones: Vec<String> = Vec::new();
@@ -754,5 +906,65 @@ mod tests {
     fn challenge_name_strips_the_wildcard_prefix() {
         assert_eq!(challenge_name("*.app.iman.us.ci"), "_acme-challenge.app.iman.us.ci");
         assert_eq!(effective_fqdn("*.app.iman.us.ci"), "_acme-challenge.app.iman.us.ci.");
+    }
+
+    #[test]
+    fn split_zone_prefers_an_explicit_zone() {
+        // Without an override the suffix table decides where the zone ends.
+        assert_eq!(split_zone("_acme-challenge.app.iman.us.ci.", ""),
+            ("iman.us.ci".into(), "_acme-challenge.app".into()));
+        // With one, the operator's zone wins — this is what makes `zone` a real
+        // field on every signed provider instead of a Cloudflare-only extra.
+        assert_eq!(split_zone("_acme-challenge.app.iman.us.ci.", "app.iman.us.ci"),
+            ("app.iman.us.ci".into(), "_acme-challenge".into()));
+        // A zone that does not contain the name is ignored, not obeyed.
+        assert_eq!(split_zone("_acme-challenge.example.com.", "elsewhere.test"),
+            ("example.com".into(), "_acme-challenge".into()));
+    }
+
+    /// The declared credential form and the code that consumes it are two lists
+    /// that used to drift: `btdomain` asked for a `base_url` nothing read, and
+    /// signing keys were resolved by scanning for field *names* that looked
+    /// secret, so `namecheap`'s `api_key` was sent as the identifier with an
+    /// empty password. This test makes that drift a build failure.
+    #[test]
+    fn every_signed_provider_consumes_exactly_what_it_declares() {
+        for (id, _name, fields) in crate::providers::DNS_PROVIDERS {
+            if dns_support(id) != "signed" { continue; }
+            let api = dns_api(id).unwrap_or_else(|| panic!("{id} is signed but has no adapter entry"));
+            let declared: Vec<&str> = fields.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+            // A token-only provider authenticates with one value in the
+            // Authorization header, so it declares no identifier at all.
+            if !api.id_field.is_empty() {
+                assert!(declared.contains(&api.id_field),
+                    "{id} signs with `{}`, which its credential form never asks for", api.id_field);
+            } else {
+                assert_eq!(cloud::style(api.style), AuthStyle::ApiKeyBearer,
+                    "{id} has no identifier field but its style needs one");
+            }
+            if !api.secret_field.is_empty() {
+                assert!(declared.contains(&api.secret_field),
+                    "{id} signs with `{}`, which its credential form never asks for", api.secret_field);
+            }
+            for field in &declared {
+                assert!(*field == api.id_field || *field == api.secret_field,
+                    "{id} declares `{field}` but no code path reads it");
+            }
+            assert!(api.unsupported.is_none(), "{id} is marked signed and unsupported at once");
+        }
+    }
+
+    /// Every provider either has an adapter or says why it has none — silence is
+    /// what turns a broken integration into a mystery 401 in the log.
+    #[test]
+    fn a_provider_without_an_adapter_explains_itself() {
+        for (id, _name, _fields) in crate::providers::DNS_PROVIDERS {
+            match dns_support(id) {
+                "unsupported" => assert!(dns_support_note(id).is_some(),
+                    "{id} is unsupported without a reason"),
+                "signed" | "native" => {}
+                other => panic!("{id} reports an unknown support level: {other}"),
+            }
+        }
     }
 }

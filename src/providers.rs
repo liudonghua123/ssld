@@ -30,7 +30,6 @@ pub const DNS_PROVIDERS: &[Spec] = &[
     ("spaceship", "Spaceship", "api_key,api_secret"),
     ("webhook", "Custom webhook DNS", "url,method,headers,data,ignore_ssl"),
     ("btdomain", "BaoTa DNS", "account_id,access_key,secret_key,base_url"),
-    ("edgeone", "Tencent EdgeOne DNS", "secret_id,secret_key"),
     ("acmedns", "acme-dns", "server_url,credentials"),
 ];
 
@@ -199,6 +198,19 @@ pub fn ca_directory(ca: &str) -> Option<String> {
     CA_PROVIDERS.iter().find(|(id, _, _)| *id == ca).map(|(_, _, url)| url.to_string()).filter(|u| !u.is_empty())
 }
 
+/// Which commit and build time this binary came from.
+///
+/// `1.0.0` is the same string for every build, so without this there is no way
+/// to tell a stale binary from a fix that did not work — which is exactly the
+/// ambiguity that made a re-reported bug look like a regression.
+pub fn build_info() -> Value {
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "commit": env!("SSLD_COMMIT"),
+        "built_at": env!("SSLD_BUILT_AT"),
+    })
+}
+
 pub fn event_exists(name: &str) -> bool { EVENTS.iter().any(|(id, _, _)| *id == name) }
 
 pub fn matches_event(patterns: &[String], event: &str, mode: &str) -> bool {
@@ -237,7 +249,13 @@ pub fn catalog() -> Value {
         })).collect())
     };
     json!({
-        "dns_providers": list(DNS_PROVIDERS),
+        "dns_providers": Value::Array(DNS_PROVIDERS.iter().map(|(id, name, third)| json!({
+            "id": id, "name": name, "detail": third,
+            // Honest capability, derived from the adapter table rather than
+            // assumed: "native", "signed" or "unsupported" with a reason.
+            "support": crate::dns::dns_support(id),
+            "note": crate::dns::dns_support_note(id),
+        })).collect()),
         "host_providers": list(HOST_PROVIDERS),
         "deploy_targets": Value::Array(DEPLOY_TARGETS.iter().map(|(id, name, family)| json!({
             "id": id, "name": name, "credential_family": family,

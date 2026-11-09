@@ -565,19 +565,21 @@
     if (provider === 'ssh') return sshFields(config || {});
     const keys = String(entry.detail || '').split(',').map(s => s.trim()).filter(Boolean);
     if (!keys.length) return '<p class="field-note">This provider needs no credentials beyond the account it runs under.</p>';
-    if (provider === 'cloudflare') return cloudflareFields(config || {}) + dnsExtras(config);
+    if (provider === 'cloudflare') return cloudflareFields(config || {}) + dnsExtras(config, provider);
     const own = keys.map(k => credInput(k, (config || {})[k])).join('');
     if (kind !== 'dns') return own;
-    return own + dnsExtras(config);
+    return own + dnsExtras(config, provider);
   }
 
   // Optional fields every DNS provider shares: a domain to exercise the write
-  // path against, and a zone override for unusual suffixes.
-  function dnsExtras(config) {
+  // path against, and — only where it is honoured — a zone override.
+  function dnsExtras(config, provider) {
+    const entry = providerEntry('dns', provider);
+    const honoursZone = provider === 'cloudflare' || (entry && entry.support === 'signed');
     return `
       <p class="field-note span-2">Optional — how the credential test behaves</p>
       ${credInput('test_domain', (config || {}).test_domain)}
-      ${credInput('zone', (config || {}).zone)}`;
+      ${honoursZone ? credInput('zone', (config || {}).zone) : ''}`;
   }
 
   function syncSshMode() {
@@ -663,9 +665,15 @@
       },
     });
 
+    // Providers whose authentication this build cannot produce are kept out of
+    // the picker instead of being offered and then failing at issuance. An
+    // existing credential that already uses one still shows, with its reason.
+    const usable = (list) => list.filter(p => p.support !== 'unsupported'
+      || (current && current.kind === $('#credKind').value && current.provider === p.id));
+
     const renderProviders = () => {
       const kind = $('#credKind').value;
-      const list = (kind === 'dns' ? S.catalog?.dns_providers : S.catalog?.host_providers) || [];
+      const list = usable((kind === 'dns' ? S.catalog?.dns_providers : S.catalog?.host_providers) || []);
       const sel = $('#credProvider');
       sel.innerHTML = list.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
       if (current && current.kind === kind && list.some(p => p.id === current.provider)) sel.value = current.provider;
@@ -677,11 +685,13 @@
       $('#credFields').innerHTML = credFieldsHtml(kind, provider, cfg);
       const entry = providerEntry(kind, provider);
       const count = String((entry && entry.detail) || '').split(',').filter(Boolean).length;
-      $('#credProviderHint').textContent = provider === 'ssh'
-        ? 'Unlocks password and private key authentication, plus optional pre and post deploy commands.'
-        : provider === 'cloudflare'
-          ? 'Cloudflare · a single API token, scoped to the zones it should manage'
-          : entry ? `${entry.name} · ${count} field${count === 1 ? '' : 's'}` : '';
+      $('#credProviderHint').textContent = entry && entry.support === 'unsupported'
+        ? `${entry.name} · ${entry.note || 'not supported by this build'} — use the custom webhook DNS adapter instead`
+        : provider === 'ssh'
+          ? 'Unlocks password and private key authentication, plus optional pre and post deploy commands.'
+          : provider === 'cloudflare'
+            ? 'Cloudflare · a single API token, scoped to the zones it should manage'
+            : entry ? `${entry.name} · ${count} field${count === 1 ? '' : 's'}` : '';
       syncSshMode();
     };
     $('#credKind').addEventListener('change', renderProviders);

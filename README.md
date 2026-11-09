@@ -11,7 +11,7 @@ Repository: <https://github.com/liudonghua123/ssld> · [简体中文](readme-zh_
 | REST endpoints | 103 (OpenAPI 3.1 index included) |
 | High-level MCP tools | 15 (JSON-RPC 2.0, streamable HTTP) |
 | Legacy `/v1/{group}/{action}` gateway actions | 71 |
-| DNS providers / host credentials / deploy targets | 25 / 18 / 32 |
+| DNS providers / host credentials / deploy targets | 24 / 18 / 32 |
 | CAs / key algorithms / notification channels / event types | 9 / 6 / 5 / 44 |
 | Workflow node types / export formats | 12 / 5 |
 | Runtime dependencies | None — JSON snapshot persistence, zero native libraries |
@@ -100,7 +100,7 @@ The same form for an SSH host, switched to password authentication — the priva
 | Domain | What is implemented |
 | --- | --- |
 | ACME v2 (RFC 8555) | Hand-written client: directory discovery, nonce management, JWS (ES256) request signing, account registration with optional External Account Binding (EAB), `newOrder`, authorization polling, `finalize`, certificate-chain download, and RFC 9773 ARI (Automated Renewal Information) renewal hints with `replaces` |
-| DNS-01 (RFC 8555 §8.4) | Native adapters for Cloudflare and acme-dns plus a generic webhook DNS provider; 20+ cloud vendors through a unified signed-HTTP layer (HMAC-SHA1 query signing, Alibaba TC3/HMAC-SHA256, AWS SigV4, Bearer, Basic, static API key); UDP TXT propagation verification (RFC 1035) against operator-configured authoritative nameservers, with CNAME delegation support |
+| DNS-01 (RFC 8555 §8.4) | Native adapters for Cloudflare and acme-dns plus a generic webhook DNS provider; nine vendors through a unified signed-HTTP layer (HMAC-SHA1 query signing, Tencent TC3/HMAC-SHA256, GoDaddy `sso-key`, static key headers, Bearer, Basic), each with the exact credential fields, header and endpoint it needs; vendors whose signing this layer cannot reproduce are reported as such instead of failing as a 401. TXT propagation checked against the Cloudflare API, then UDP (RFC 1035) against operator-configured nameservers, then DoH, with CNAME delegation support |
 | Certificate vault | Import from PEM/DER/PFX/JKS, X.509 parsing (SAN, chain, fingerprints, algorithms), operator-assigned names, issuance preview, re-use of still-valid certificates, expiry scanning, ZIP/PEM/DER export, external PFX/JKS conversion via `openssl`/`keytool`, bulk renewal |
 | Deployment | 32 target kinds: localhost, SSH/SFTP (private key or username+password), generic webhook, deploy plugins (stdin/stdout protocol), BT Panel, 1Panel, SafeLine, LeCDN, Tencent Cloud, Alibaba Cloud, Qiniu, Baidu Cloud, Huawei Cloud, Volcengine, Doge Cloud, RainYun and more; pre/post commands and idempotent skip when the target already holds the matching certificate |
 | Credentials | DNS and host credential vaults, EAB key pairs, ACME account management, secret masking in list endpoints, connectivity tests, remote site listing, key rotation; the console builds each form from the provider's declared field list and tests the saved credential in place |
@@ -193,8 +193,8 @@ Settings can also be changed at runtime through `PUT /api/v1/settings`, with no 
 | [docs/WEBHOOKS.md](docs/WEBHOOKS.md) | Subscription fields, events and wildcards, signature verification, templates, retries, redelivery, stats |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Module map, data model, ACME flow, workflows and scheduling, storage, security boundary |
 | [readme-zh_CN.md](readme-zh_CN.md) | 简体中文说明 |
-| [tests/smoke.js](tests/smoke.js) | End-to-end smoke test (38 checks) |
-| [tests/verify-dns-acme.mjs](tests/verify-dns-acme.mjs) | DNS credential test plus full ACME issuance against local Cloudflare and ACME mocks (18 checks) |
+| [tests/smoke.js](tests/smoke.js) | End-to-end smoke test (39 checks) |
+| [tests/verify-dns-acme.mjs](tests/verify-dns-acme.mjs) | DNS credential test plus full ACME issuance against local Cloudflare and ACME mocks (20 checks) |
 | [tests/verify-cf-auth.mjs](tests/verify-cf-auth.mjs) | Cloudflare token shapes: account-owned, user-owned, read-only, revoked (18 checks) |
 
 ---
@@ -205,10 +205,10 @@ Completed on Windows / Rust stable / MSVC:
 
 - `cargo check`, `cargo build`: **0 errors, 0 warnings**.
 - Front-end design gates (external design-review scripts, not shipped in this repo): static lint **0 FAIL**; viewport checks at 1440 / 768 / 390 **0 FAIL, 0 WARN**.
-- `node tests/smoke.js [port]`: **38 / 38 passing** on a fresh empty state using the example config, covering service and static assets, three-tier private CA and its constraints, certificate import and SANs, ZIP export, pipeline build and execution, monitor bulk import, gateway compatibility, `410 Gone` for CLI-control actions, webhooks and the event vocabulary, audit, backup/restore, the MCP tool list and 5 high-level tools.
-- `node tests/verify-dns-acme.mjs [port]`: **18 / 18 passing**. Drives the real HTTP API against a local Cloudflare mock and a local ACME directory, and its mocks enforce the two protocol rules that a lenient mock would hide: a POST-as-GET must carry an empty payload, and `newAccount` must embed a JWK with no `kid`. Covers zone resolution for `app.iman.us.ci` → `iman.us.ci`, wildcard identifiers in `newOrder`, the wildcard SAN in the signed certificate, skipping an already-valid authorization, and no TXT records left behind after a failed challenge.
+- `node tests/smoke.js [port]`: **39 / 39 passing** on a fresh empty state using the example config, covering service and static assets, three-tier private CA and its constraints, certificate import and SANs, ZIP export, pipeline build and execution, monitor bulk import, gateway compatibility, `410 Gone` for CLI-control actions, webhooks and the event vocabulary, audit, backup/restore, the MCP tool list and 5 high-level tools.
+- `node tests/verify-dns-acme.mjs [port]`: **20 / 20 passing**. Drives the real HTTP API against a local Cloudflare mock and a local ACME directory, and its mocks enforce the two protocol rules that a lenient mock would hide: a POST-as-GET must carry an empty payload, and `newAccount` must embed a JWK with no `kid`. Covers zone resolution for `app.iman.us.ci` → `iman.us.ci`, wildcard identifiers in `newOrder`, the wildcard SAN in the signed certificate, skipping an already-valid authorization, and no TXT records left behind after a failed challenge.
 - `node tests/verify-cf-auth.mjs [port]`: **18 / 18 passing**. Four token shapes — an account-owned token that answers 401 on `/user/tokens/verify` while listing zones fine, a user-owned token, a read-only token, and a revoked one — proving the credential test judges capability rather than an identity endpoint.
-- `cargo test`: **9 / 9 passing**, including the JWS payload and header rules above.
+- `cargo test`: **12 / 12 passing**, including the JWS payload and header rules above, and `every_signed_provider_consumes_exactly_what_it_declares`, which fails the build when a DNS provider's credential form and its adapter drift apart.
 - Real-world check: a live Let's Encrypt issuance for `app.iman.us.ci` + `*.app.iman.us.ci` completed against a real Cloudflare zone, producing a certificate with both SANs, a full chain, and no leftover TXT records.
 - Webhook suite: signatures byte-compared against `crypto.createHmac` (VALID), event filtering, custom headers, template rendering, delivery ledger, test send, redelivery, statistics and live SSE broadcast all passed.
 

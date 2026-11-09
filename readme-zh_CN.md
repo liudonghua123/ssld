@@ -11,7 +11,7 @@ ssld 将 TLS 证书的完整生命周期 —— ACME 注册、DNS-01 验证、�
 | REST 端点 | 103（内置 OpenAPI 3.1 索引） |
 | MCP 高层工具 | 15（JSON-RPC 2.0，streamable HTTP） |
 | 兼容 `/v1/{group}/{action}` 网关动作 | 71 |
-| DNS 服务商 / 主机凭据 / 部署目标 | 25 / 18 / 32 |
+| DNS 服务商 / 主机凭据 / 部署目标 | 24 / 18 / 32 |
 | CA / 密钥算法 / 通知渠道 / 事件类型 | 9 / 6 / 5 / 44 |
 | 工作流节点类型 / 导出格式 | 12 / 5 |
 | 运行时依赖 | 无 —— JSON 快照持久化，零原生库 |
@@ -100,7 +100,7 @@ ssld 将 TLS 证书的完整生命周期 —— ACME 注册、DNS-01 验证、�
 | 领域 | 实现内容 |
 | --- | --- |
 | ACME v2（RFC 8555） | 手写客户端：目录发现、nonce 管理、JWS（ES256）请求签名、带可选 External Account Binding（EAB）的账户注册、`newOrder`、authorization 轮询、`finalize`、证书链下载，以及 RFC 9773 ARI（Automated Renewal Information）续期提示与 `replaces` |
-| DNS-01（RFC 8555 §8.4） | Cloudflare 与 acme-dns 原生适配器及通用 Webhook DNS；20 余家云厂商走统一签名 HTTP 层（HMAC-SHA1 查询签名、阿里云 TC3/HMAC-SHA256、AWS SigV4、Bearer、Basic、静态 API Key）；对运维配置的权威 nameserver 做 UDP TXT 传播校验（RFC 1035），支持 CNAME 委派 |
+| DNS-01（RFC 8555 §8.4） | Cloudflare 与 acme-dns 原生适配器及通用 Webhook DNS；9 家云厂商走统一签名 HTTP 层（HMAC-SHA1 查询签名、腾讯云 TC3/HMAC-SHA256、GoDaddy `sso-key`、静态 Key 头、Bearer、Basic），每家的凭据字段、请求头与端点都显式声明；签名方式无法复现的厂商会明确告知而不是伪装成 401。TXT 传播校验依次为 Cloudflare API → UDP（RFC 1035，打运维配置的权威 NS）→ DoH，支持 CNAME 委派 |
 | 证书仓库 | PEM/DER/PFX/JKS 导入，X.509 解析（SAN、证书链、指纹、算法），证书名称标签，签发预览，仍有效证书复用，过期扫描，ZIP/PEM/DER 导出，经 `openssl`/`keytool` 的 PFX/JKS 外部转换，批量续期 |
 | 部署 | 32 类目标：localhost、SSH/SFTP（私钥或用户名密码）、通用 Webhook、部署插件（stdin/stdout 协议）、宝塔面板、1Panel、SafeLine、LeCDN、腾讯云、阿里云、七牛、百度云、华为云、火山引擎、多吉云、RainYun 等；支持前置/后置命令与目标已持有同证书时的幂等跳过 |
 | 凭据 | DNS 与主机凭据库、EAB 密钥对、ACME 账户管理、列表接口密钥脱敏、连通性测试、远端站点列表、密钥轮换；控制台按服务商声明的字段自动生成表单，并支持保存后原地测试 |
@@ -193,8 +193,8 @@ curl -s http://127.0.0.1:7979/mcp -H 'Content-Type: application/json' \
 | [docs/WEBHOOKS.md](docs/WEBHOOKS.md) | 订阅字段、事件与通配符、签名校验、模板、重试、重放与统计 |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 模块地图、数据模型、ACME 流程、工作流与调度、存储与安全边界 |
 | [README.md](README.md) | English README |
-| [tests/smoke.js](tests/smoke.js) | 端到端冒烟测试（38 项检查） |
-| [tests/verify-dns-acme.mjs](tests/verify-dns-acme.mjs) | DNS 凭据测试与完整 ACME 签发，跑本地 Cloudflare / ACME 双 mock（18 项） |
+| [tests/smoke.js](tests/smoke.js) | 端到端冒烟测试（39 项检查） |
+| [tests/verify-dns-acme.mjs](tests/verify-dns-acme.mjs) | DNS 凭据测试与完整 ACME 签发，跑本地 Cloudflare / ACME 双 mock（20 项） |
 | [tests/verify-cf-auth.mjs](tests/verify-cf-auth.mjs) | Cloudflare token 四种形态：account-owned、user-owned、只读、已吊销（18 项） |
 
 ---
@@ -205,10 +205,10 @@ curl -s http://127.0.0.1:7979/mcp -H 'Content-Type: application/json' \
 
 - `cargo check`、`cargo build`：**0 error、0 warning**。
 - 前端设计检查（仓库外的设计评审脚本，不随源码分发）：静态规范检查 **0 FAIL**；1440 / 768 / 390 三档视口检查 **0 FAIL、0 WARN**。
-- 端到端冒烟测试 `node tests/smoke.js [port]`：**38 / 38 通过**（在全新空状态与示例配置下运行），覆盖服务与静态资源、私有 CA 三级层级与约束、证书导入与 SAN、ZIP 导出、流水线构建与执行、监控批量导入、网关兼容性、CLI 控制动作返回 `410 Gone`、Webhook 与事件词表、审计与备份恢复、MCP 工具列表及 5 个高层工具。
-- `node tests/verify-dns-acme.mjs [port]`：**18 / 18 通过**。直接打真实 HTTP API，对端是本地 Cloudflare mock 与本地 ACME 目录；mock 会强制两条协议规则（宽松 mock 会掩盖它们）：POST-as-GET 的 payload 必须为空，`newAccount` 必须内嵌 JWK 且不带 `kid`。覆盖 `app.iman.us.ci` → `iman.us.ci` 的 zone 解析、`newOrder` 里的通配符标识符、签发证书带通配符 SAN、跳过已 valid 的 authz、挑战失败后不留 TXT。
+- 端到端冒烟测试 `node tests/smoke.js [port]`：**39 / 39 通过**（在全新空状态与示例配置下运行），覆盖服务与静态资源、私有 CA 三级层级与约束、证书导入与 SAN、ZIP 导出、流水线构建与执行、监控批量导入、网关兼容性、CLI 控制动作返回 `410 Gone`、Webhook 与事件词表、审计与备份恢复、MCP 工具列表及 5 个高层工具。
+- `node tests/verify-dns-acme.mjs [port]`：**20 / 20 通过**。直接打真实 HTTP API，对端是本地 Cloudflare mock 与本地 ACME 目录；mock 会强制两条协议规则（宽松 mock 会掩盖它们）：POST-as-GET 的 payload 必须为空，`newAccount` 必须内嵌 JWK 且不带 `kid`。覆盖 `app.iman.us.ci` → `iman.us.ci` 的 zone 解析、`newOrder` 里的通配符标识符、签发证书带通配符 SAN、跳过已 valid 的 authz、挑战失败后不留 TXT。
 - `node tests/verify-cf-auth.mjs [port]`：**18 / 18 通过**。四种 token 形态——`/user/tokens/verify` 返回 401 但能正常列 zone 的 account-owned token、user-owned token、只读 token、已吊销 token——证明凭据测试是按能力判断而非某个身份端点。
-- `cargo test`：**9 / 9 通过**，含上述 JWS payload 与 header 规则。
+- `cargo test`：**12 / 12 通过**，含上述 JWS payload 与 header 规则，以及 `every_signed_provider_consumes_exactly_what_it_declares`——DNS provider 的凭据表单与适配器一旦漂移，构建即失败。
 - 真实环境验证：在真实 Cloudflare zone 上对 `app.iman.us.ci` + `*.app.iman.us.ci` 完成了一次 Let's Encrypt 签发，证书同时带两个 SAN、链完整、无残留 TXT 记录。
 - Webhook 专项：签名与 `crypto.createHmac` 逐字节比对（VALID）、事件过滤、自定义 header、模板渲染、投递台账、测试发送、重放、统计、SSE 实时广播全部通过。
 

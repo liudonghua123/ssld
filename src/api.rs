@@ -270,6 +270,7 @@ async fn spa_fallback(State(_core): State<Shared>, req: Request) -> Response {
 
 async fn health(State(core): State<Shared>) -> Json<Value> {
     ok(json!({ "status": "ok", "service": "ssld", "version": env!("CARGO_PKG_VERSION"),
+        "build": crate::providers::build_info(),
         "started_at": core.started_at, "uptime_seconds": (chrono::Utc::now().timestamp()
             - chrono::DateTime::parse_from_rfc3339(&core.started_at).map(|d| d.timestamp()).unwrap_or(0)),
         "scheduler": core.config.scheduler.enabled, "mcp": core.config.mcp.enabled,
@@ -279,7 +280,8 @@ async fn endpoints() -> Json<Value> { ok(json!({ "count": ENDPOINT_COUNT, "endpo
 async fn capabilities() -> Json<Value> { ok(crate::providers::catalog()) }
 async fn overview(State(core): State<Shared>) -> Json<Value> { ok(crate::overview::overview(&core)) }
 async fn audit(State(core): State<Shared>) -> Json<Value> { ok(crate::overview::audit(&core)) }
-async fn version() -> Json<Value> { ok(json!({ "version": env!("CARGO_PKG_VERSION"), "name": "ssld", "license": "MIT", "language": "Rust" })) }
+async fn version() -> Json<Value> { ok(json!({ "version": env!("CARGO_PKG_VERSION"), "name": "ssld", "license": "MIT", "language": "Rust",
+    "build": crate::providers::build_info() })) }
 async fn openapi() -> Json<Value> { ok(super_api_document()) }
 
 fn super_api_document() -> Value {
