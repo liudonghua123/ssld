@@ -90,12 +90,14 @@ const unwrap = r => r.json?.data;
 
   console.log('\n[certificate repository]');
   const imported = await req('POST', '/api/v1/certificates/import', {
-    cert: leaf.cert, key: leaf.key, issuer_cert: ''
+    name: 'smoke-leaf', cert: leaf.cert, key: leaf.key, issuer_cert: ''
   });
   check('certificate imported', ok(imported), `id=${unwrap(imported)?.id}`);
   const cid = unwrap(imported)?.id;
   const list = await req('GET', '/api/v1/certificates');
-  check('certificate listed', (unwrap(list)?.list || []).some(c => c.id === cid));
+  const row = (unwrap(list)?.list || []).find(c => c.id === cid);
+  check('certificate listed', !!row);
+  check('certificate keeps its name', row?.name === 'smoke-leaf', `name=${row?.name}`);
   const inspect = await req('GET', `/api/v1/certificates/${cid}/inspect`);
   const san = unwrap(inspect)?.parsed?.domains || [];
   check('inspect reports SANs', san.includes('checkout.lumenlabs.dev'), `domains=${san.join(',')}`);

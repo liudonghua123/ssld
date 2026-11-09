@@ -369,7 +369,7 @@ async fn certs_import(State(core): State<Shared>, Json(body): Json<Value>) -> Re
 }
 async fn certs_apply(State(core): State<Shared>, Json(body): Json<Value>) -> Result<Json<Value>> {
     let outcome = crate::certs::apply_certificate(&core, parse::<crate::certs::ApplyRequest>(body)?).await?;
-    Ok(ok(json!({ "cert_id": outcome.cert.id, "domains": outcome.cert.domains,
+    Ok(ok(json!({ "cert_id": outcome.cert.id, "name": outcome.cert.name, "domains": outcome.cert.domains,
         "end_time": outcome.cert.end_time, "reused": outcome.reused, "renewed": outcome.renewed, "detail": outcome.detail })))
 }
 async fn certs_preview(Json(body): Json<Value>) -> Result<Json<Value>> {

@@ -289,7 +289,7 @@
     $('#wfCount').textContent = `${S.workflows.length} defined`;
     $('#workflowList').innerHTML = S.workflows.length ? S.workflows.map(w => `<div class="stack-item">
       <div><h3>${esc(w.name)}</h3><p>${w.node_count} nodes · ${esc(w.exec_type)} · ${w.active ? 'active' : 'paused'} · last: ${esc(w.last_run_status || 'never')}</p></div>
-      <div class="item-actions"><button class="mini-button" data-wf-run="${w.id}">Run</button><button class="mini-button" data-wf-toggle="${w.id}" data-active="${w.active}">${w.active ? 'Pause' : 'Enable'}</button><button class="mini-button" data-wf-delete="${w.id}">Delete</button></div></div>`).join('')
+      <div class="item-actions"><button class="mini-button" data-wf-edit="${w.id}">Edit</button><button class="mini-button" data-wf-run="${w.id}">Run</button><button class="mini-button" data-wf-toggle="${w.id}" data-active="${w.active}">${w.active ? 'Pause' : 'Enable'}</button><button class="mini-button" data-wf-delete="${w.id}">Delete</button></div></div>`).join('')
       : '<p class="empty-line">No workflows. Build a pipeline to automate issue, deploy and notify.</p>';
     $('#runList').innerHTML = S.runs.length ? S.runs.map(r => `<div class="stack-item">
       <div><h3>${esc(r.workflow_name || `Workflow ${r.workflow_id}`)} ${statePill(r.status)}</h3><p>${esc(fmtTime(r.created_at))} · ${r.succeeded} succeeded / ${r.failed} failed · ${esc(r.exec_type)}</p></div>
@@ -336,10 +336,15 @@
   function renderCredentials() {
     const tbody = $('#accessTable tbody');
     if (!S.accesses.length) { tbody.innerHTML = '<tr><td colspan="5" class="table-empty">No credentials. Add a DNS or host provider key.</td></tr>'; return; }
+    const summary = (a) => {
+      const keys = Object.keys(a.config || {}).filter(k => !(a.config[k] === '' || a.config[k] === null));
+      if (!keys.length) return 'no fields set';
+      return keys.map(k => (a.config[k] === '******' ? `${k} ••••` : k)).join(', ');
+    };
     tbody.innerHTML = S.accesses.map(a => `<tr>
       <td class="domain">${esc(a.name)}</td><td>${mono(a.provider)}</td><td>${esc(a.kind)}</td>
-      <td>${esc(fmtTime(a.updated_at))}</td>
-      <td class="actions"><button class="mini-button" data-access-test="${a.id}">Test</button><button class="mini-button" data-access-delete="${a.id}">Delete</button></td></tr>`).join('');
+      <td><span class="sub-inline">${esc(summary(a))}</span></td>
+      <td class="actions"><button class="mini-button" data-access-test="${a.id}">Test</button><button class="mini-button" data-access-edit="${a.id}">Edit</button><button class="mini-button" data-access-delete="${a.id}">Delete</button></td></tr>`).join('');
   }
 
   function renderCapabilityStrip() {
@@ -433,6 +438,621 @@
       : '<p class="empty-line">No notification channels. Add SMTP, webhook, DingTalk, Feishu or WeCom.</p>';
   }
 
+  // ---- credentials --------------------------------------------------------
+  // Every provider in the catalog declares its own field list, so the form is
+  // generated from that list instead of asking the operator to hand-write JSON.
+  const FIELD_META = {
+    host: { label: 'Host', placeholder: '10.0.0.12 or srv.example.com' },
+    port: { label: 'Port', placeholder: '22' },
+    user: { label: 'Username', placeholder: 'root' },
+    username: { label: 'Username' },
+    password: { label: 'Password', secret: true },
+    key: { label: 'Private key', textarea: true, span: true, hint: 'Paste the PEM contents. Leave empty to use the SSH agent of the ssld process.' },
+    url: { label: 'Endpoint URL', placeholder: 'https://panel.example.com', span: true },
+    api_key: { label: 'API key', secret: true },
+    api_secret: { label: 'API secret', secret: true },
+    api_token: { label: 'API token', secret: true },
+    api_user: { label: 'API user' },
+    access_key: { label: 'Access key', secret: true },
+    secret_key: { label: 'Secret key', secret: true },
+    access_key_id: { label: 'Access key ID' },
+    access_key_secret: { label: 'Access key secret', secret: true },
+    secret_access_key: { label: 'Secret access key', secret: true },
+    secret_id: { label: 'Secret ID' },
+    tenant_id: { label: 'Tenant ID' },
+    client_id: { label: 'Client ID' },
+    client_secret: { label: 'Client secret', secret: true },
+    region: { label: 'Region', placeholder: 'us-east-1' },
+    environment: { label: 'Environment', placeholder: 'AzureCloud' },
+    base_url: { label: 'Base URL', span: true },
+    account_id: { label: 'Account ID' },
+    auth_id: { label: 'Auth ID' },
+    auth_password: { label: 'Auth password', secret: true },
+    email: { label: 'Account email' },
+    method: { label: 'HTTP method', options: ['POST', 'PUT', 'GET'] },
+    headers: { label: 'Headers', kv: true, span: true, hint: 'One per line, for example Authorization: Bearer abc' },
+    data: { label: 'Request body', textarea: true, span: true, hint: 'Template with __domain__, __value__ and __keyAuth__' },
+    ignore_ssl: { label: 'TLS verification', check: true, checkLabel: 'Skip TLS verification for this endpoint' },
+    version: { label: 'API version', placeholder: 'v2' },
+    server_url: { label: 'Server URL', span: true },
+    credentials: { label: 'acme-dns account', textarea: true, span: true, hint: 'JSON returned when the acme-dns account was registered' },
+    key_length: { label: 'Key length' },
+  };
+  const humanize = (key) => key.replace(/_/g, ' ').replace(/^\w/, c => c.toUpperCase());
+
+  function providerEntry(kind, id) {
+    const list = (kind === 'dns' ? S.catalog?.dns_providers : S.catalog?.host_providers) || [];
+    return list.find(p => p.id === id);
+  }
+
+  function credInput(key, value) {
+    const m = FIELD_META[key] || {};
+    const label = m.label || humanize(key);
+    const hint = m.hint ? `<span class="field-hint">${esc(m.hint)}</span>` : '';
+    const span = m.span ? ' span-2' : '';
+    if (m.check) {
+      const on = value === true || value === 1 || value === '1' || value === 'true';
+      return `<div class="form-field span-2"><label class="check-line"><input type="checkbox" data-field="${esc(key)}" data-kind="bool" ${on ? 'checked' : ''}> ${esc(m.checkLabel || label)}</label></div>`;
+    }
+    let input;
+    if (m.kv) {
+      const text = value && typeof value === 'object'
+        ? Object.entries(value).map(([k, v]) => `${k}: ${v}`).join('\n') : String(value || '');
+      input = `<textarea data-field="${esc(key)}" data-kind="kv" rows="3">${esc(text)}</textarea>`;
+    } else if (m.textarea) {
+      input = `<textarea data-field="${esc(key)}" data-kind="text" rows="4">${esc(typeof value === 'string' ? value : '')}</textarea>`;
+    } else if (m.options) {
+      input = `<select data-field="${esc(key)}" data-kind="text">${m.options.map(o => `<option ${String(value) === o ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>`;
+    } else {
+      input = `<input data-field="${esc(key)}" data-kind="text" type="${m.secret ? 'password' : 'text'}"
+        value="${esc(value ?? '')}" placeholder="${esc(m.placeholder || '')}" autocomplete="off" spellcheck="false">`;
+    }
+    return `<div class="form-field${span}"><label>${esc(label)}</label>${input}${hint}</div>`;
+  }
+
+  function sshFields(config) {
+    const mode = config.mode === 'password' ? 'password'
+      : config.mode === 'key' ? 'key'
+        : (config.password && !config.key ? 'password' : 'key');
+    return `
+      <div class="form-field"><label>Host</label><input data-field="host" data-kind="text" value="${esc(config.host || '')}" placeholder="10.0.0.12 or srv.example.com" autocomplete="off"></div>
+      <div class="form-field"><label>Port</label><input data-field="port" data-kind="text" value="${esc(config.port || '22')}" placeholder="22" autocomplete="off"></div>
+      <div class="form-field"><label>Username</label><input data-field="user" data-kind="text" value="${esc(config.user || 'root')}" placeholder="root" autocomplete="off"></div>
+      <div class="form-field"><label>Authentication</label><select id="sshMode">
+        <option value="key" ${mode === 'key' ? 'selected' : ''}>Private key</option>
+        <option value="password" ${mode === 'password' ? 'selected' : ''}>Username and password</option>
+      </select></div>
+      <div class="form-field span-2" data-auth-block="key">
+        <label>Private key</label>
+        <textarea data-field="key" data-kind="text" data-auth="key" rows="5" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----">${esc(typeof config.key === 'string' ? config.key : '')}</textarea>
+        <span class="field-hint">PEM contents. Used with IdentitiesOnly so it never falls back to the agent.</span>
+      </div>
+      <div class="form-field span-2" data-auth-block="password">
+        <label>Password</label>
+        <input data-field="password" data-kind="text" data-auth="password" type="password" value="${esc(typeof config.password === 'string' ? config.password : '')}" autocomplete="new-password">
+        <span class="field-hint">Needs the sshpass binary on the host running ssld.</span>
+      </div>
+      <div class="form-field span-2"><span class="field-hint">Store a key, a password, or both. Both are accepted; the active method is what gets used.</span></div>`;
+  }
+
+  function credFieldsHtml(kind, provider, config) {
+    const entry = providerEntry(kind, provider);
+    if (!entry) return '<p class="field-note">Pick a provider to see the fields it needs.</p>';
+    if (provider === 'localhost') return '<p class="field-note">Writing to the local filesystem needs no credentials.</p>';
+    if (provider === 'ssh') return sshFields(config || {});
+    const keys = String(entry.detail || '').split(',').map(s => s.trim()).filter(Boolean);
+    if (!keys.length) return '<p class="field-note">This provider needs no credentials beyond the account it runs under.</p>';
+    return keys.map(k => credInput(k, (config || {})[k])).join('');
+  }
+
+  function syncSshMode() {
+    const mode = $('#sshMode')?.value;
+    if (!mode) return;
+    $$('#credFields [data-auth-block]').forEach(el => { el.hidden = el.dataset.authBlock !== mode; });
+  }
+
+  function collectCredConfig() {
+    const cfg = {};
+    $$('#credFields [data-field]').forEach(el => {
+      const block = el.closest('[data-auth-block]');
+      if (block && block.hidden) return;               // inactive auth method
+      const key = el.dataset.field;
+      if (el.dataset.kind === 'bool') cfg[key] = el.checked;
+      else if (el.dataset.kind === 'kv') {
+        const obj = {};
+        el.value.split('\n').map(l => l.trim()).filter(Boolean).forEach(line => {
+          const i = line.indexOf(':');
+          if (i > 0) obj[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+        });
+        if (Object.keys(obj).length) cfg[key] = obj;
+      } else {
+        const v = el.value;
+        if (v === '******') cfg[key] = '******';
+        else if (v !== '') cfg[key] = v;
+      }
+    });
+    const mode = $('#sshMode')?.value;
+    if (mode) {
+      cfg.mode = mode;
+      if (mode === 'password') delete cfg.key;
+      else delete cfg.password;
+    }
+    return cfg;
+  }
+
+  async function accessModal(existing) {
+    let current = existing || null;
+    const kindOf = current?.kind || 'dns';
+    const html = `<div class="form-grid">
+      <div class="form-field"><label>Name</label><input id="credName" value="${esc(current?.name || '')}" placeholder="Production DNS" autocomplete="off"></div>
+      <div class="form-field"><label>Kind</label><select id="credKind">
+        <option value="dns" ${kindOf === 'dns' ? 'selected' : ''}>DNS provider</option>
+        <option value="host" ${kindOf === 'host' ? 'selected' : ''}>Host and deploy target</option>
+      </select></div>
+      <div class="form-field span-2"><label>Provider</label><select id="credProvider"></select>
+        <span class="field-hint" id="credProviderHint"></span></div>
+      <div class="form-grid span-2" id="credFields"></div>
+    </div>`;
+
+    const save = async () => {
+      const name = $('#credName').value.trim();
+      if (!name) throw new Error('Name is required');
+      const body = { name, kind: $('#credKind').value, provider: $('#credProvider').value, config: collectCredConfig() };
+      if (current) { await put(`/api/v1/accesses/${current.id}`, body); toast('Credential saved'); }
+      else { current = await post('/api/v1/accesses', body); toast('Credential created'); }
+      return current;
+    };
+
+    openModal(existing ? 'Edit credential' : 'Add credential', html, async () => {
+      await save();
+      await refresh(true); await loadViewData('credentials');
+    }, {
+      wide: true, submitLabel: existing ? 'Save' : 'Create',
+      testLabel: 'Save and test',
+      onTest: async () => {
+        const a = await save();
+        const r = await post(`/api/v1/accesses/${a.id}/test`);
+        const detail = r.detail || {};
+        const summary = detail.reachable === false ? 'provider not reachable'
+          : detail.auth ? `reachable, ${detail.auth} auth` : 'provider reachable';
+        return `${a.provider}: ${summary}${detail.output ? ` (${String(detail.output).trim()})` : ''}`;
+      },
+    });
+
+    const renderProviders = () => {
+      const kind = $('#credKind').value;
+      const list = (kind === 'dns' ? S.catalog?.dns_providers : S.catalog?.host_providers) || [];
+      const sel = $('#credProvider');
+      sel.innerHTML = list.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
+      if (current && current.kind === kind && list.some(p => p.id === current.provider)) sel.value = current.provider;
+      renderFields();
+    };
+    const renderFields = () => {
+      const kind = $('#credKind').value, provider = $('#credProvider').value;
+      const cfg = current && current.kind === kind && current.provider === provider ? current.config : {};
+      $('#credFields').innerHTML = credFieldsHtml(kind, provider, cfg);
+      const entry = providerEntry(kind, provider);
+      $('#credProviderHint').textContent = provider === 'ssh'
+        ? 'Unlocks password and private key authentication, plus optional pre and post deploy commands.'
+        : entry ? `${entry.name} · ${(String(entry.detail || '').split(',').filter(Boolean).length)} fields` : '';
+      syncSshMode();
+    };
+    $('#credKind').addEventListener('change', renderProviders);
+    $('#credProvider').addEventListener('change', renderFields);
+    $('#credFields').addEventListener('change', (ev) => { if (ev.target.id === 'sshMode') syncSshMode(); });
+    renderProviders();
+  }
+
+  function wireChips(list, entry, hidden) {
+    const values = [];
+    const render = () => {
+      list.innerHTML = values.map((v, i) => `<span class="chip">${esc(v)}<button type="button" class="chip-x" data-chip="${i}" aria-label="Remove ${esc(v)}">×</button></span>`).join('');
+      hidden.value = values.join(' ');
+    };
+    const commit = (raw) => {
+      raw.split(/[\s,]+/).map(s => s.trim()).filter(Boolean).forEach(v => {
+        const clean = v.toLowerCase().replace(/^https?:\/\//, '').replace(/\/$/, '');
+        if (clean && !values.includes(clean)) values.push(clean);
+      });
+      entry.value = '';
+      render();
+    };
+    entry.addEventListener('keydown', (e) => {
+      if (e.key === ' ' || e.key === 'Enter' || e.key === ',') { e.preventDefault(); commit(entry.value); }
+      else if (e.key === 'Backspace' && !entry.value && values.length) { values.pop(); render(); }
+    });
+    entry.addEventListener('blur', () => { if (entry.value.trim()) commit(entry.value); });
+    entry.addEventListener('input', () => { if (/[\s,]/.test(entry.value)) commit(entry.value); });
+    list.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-chip]');
+      if (!btn) return;
+      values.splice(Number(btn.dataset.chip), 1); render();
+    });
+    $('#chipField')?.addEventListener('click', (e) => { if (e.target.id === 'chipField') entry.focus(); });
+    render();
+  }
+
+  // ---- workflow editor -----------------------------------------------------
+  const E = { open: false, wf: null, chain: [], sel: null, chains: {}, isNew: false };
+  const NODE_LABEL = {
+    start: 'Start', end: 'End', default: 'Placeholder', branch: 'Parallel branch', condition: 'Branch',
+    execute_result_branch: 'Result branch', execute_result_condition: 'Result condition',
+    apply: 'Apply certificate', deploy: 'Deploy certificate', upload: 'Use certificate',
+    notify: 'Send notification', private_ca: 'Private CA leaf',
+  };
+  const nodeLabel = (type) => NODE_LABEL[type] || humanize(type);
+
+  function seqId(prefix) { return `${prefix}-${Math.random().toString(36).slice(2, 8)}`; }
+
+  function blankNode(type) {
+    const config = {};
+    if (type === 'apply') Object.assign(config, { domains: '', ca: '', provider_id: 0 });
+    if (type === 'deploy') Object.assign(config, { provider: '', provider_id: 0, skip: 0 });
+    if (type === 'notify') Object.assign(config, { subject: 'ssld certificate workflow', body: 'Certificate workflow finished.' });
+    if (type === 'private_ca') Object.assign(config, { ca_id: 0, cn: '', valid_days: 365 });
+    return { id: seqId('n'), type, name: nodeLabel(type), config, inputs: [], child_node: null, condition_nodes: [], validated: true };
+  }
+
+  function normalize(root) {
+    const chain = [];
+    let cur = root;
+    while (cur) {
+      const node = Object.assign({}, cur);
+      node.child_node = null;
+      node.branches = (cur.condition_nodes || []).map(t => normalize(t));
+      delete node.condition_nodes;
+      if (!node.id) node.id = seqId('n');
+      if (!node.config || typeof node.config !== 'object') node.config = {};
+      chain.push(node);
+      cur = cur.child_node || null;
+    }
+    return chain;
+  }
+
+  function serialize(chain) {
+    let next = null;
+    for (let i = chain.length - 1; i >= 0; i--) {
+      const src = chain[i];
+      const node = Object.assign({}, src);
+      delete node.branches;
+      node.condition_nodes = (src.branches || []).map(b => serialize(b)).filter(Boolean);
+      node.child_node = next;
+      next = node;
+    }
+    return chain.length ? next : null;
+  }
+
+  function chainId(arr) {
+    if (!arr.__cid) { arr.__cid = seqId('c'); E.chains[arr.__cid] = arr; }
+    return arr.__cid;
+  }
+
+  function nodeSummary(node) {
+    const c = node.config || {};
+    switch (node.type) {
+      case 'apply': return [c.domains || 'no domains yet', c.ca, c.algorithm].filter(Boolean).join(' · ');
+      case 'deploy': return [c.provider || 'no target', c.domain, c.skip ? 'idempotent' : ''].filter(Boolean).join(' · ');
+      case 'notify': return [c.subject, c.provider_id ? `channel ${c.provider_id}` : ''].filter(Boolean).join(' · ') || 'no channel yet';
+      case 'upload': return c.cert_id ? `certificate ${c.cert_id}` : (c.domains || 'match from vault');
+      case 'private_ca': return [c.cn || 'no common name', c.valid_days ? `${c.valid_days}d` : ''].filter(Boolean).join(' · ');
+      case 'branch': return `${(node.branches || []).length} parallel branch(es)`;
+      case 'start': return 'entry point, carries the schedule';
+      case 'end': return 'terminal node';
+      default: return humanize(node.type);
+    }
+  }
+
+  function renderPalette() {
+    const types = ['apply', 'deploy', 'upload', 'notify', 'private_ca', 'branch'];
+    $('#wfPalette').innerHTML = `
+      <p class="palette-title">Add a node</p>
+      ${types.map(t => `<button type="button" class="palette-item" data-add-node="${t}">
+        <span class="wf-type wf-type-${t}">${esc(t.replace(/_/g, ' '))}</span>
+        <span>${esc(nodeLabel(t))}</span></button>`).join('')}
+      <p class="palette-note">Nodes are inserted after the selected one, otherwise just before End.</p>`;
+  }
+
+  function renderChain(chain, depth) {
+    const cid = chainId(chain);
+    const cards = chain.map((node, index) => {
+      const selected = E.sel && E.sel.chain === chain && E.sel.index === index;
+      const locked = node.type === 'start' || node.type === 'end';
+      const branches = (node.branches || []).map((b, bi) => `
+        <div class="wf-branch">
+          <div class="wf-branch-head"><span>Branch ${bi + 1}</span>
+            <button type="button" class="mini-button" data-del-branch="${bi}" data-owner="${index}">Remove</button></div>
+          ${renderChain(b, depth + 1)}
+        </div>`).join('');
+      return `
+      <div class="wf-node${selected ? ' is-selected' : ''}${locked ? ' is-locked' : ''}"
+           data-chain="${cid}" data-index="${index}" draggable="${locked ? 'false' : 'true'}">
+        <span class="wf-handle" aria-hidden="true">⋮⋮</span>
+        <div class="wf-node-body">
+          <span class="wf-type wf-type-${esc(node.type)}">${esc(node.type.replace(/_/g, ' '))}</span>
+          <strong>${esc(node.name || nodeLabel(node.type))}</strong>
+          <span class="wf-node-meta">${esc(nodeSummary(node))}</span>
+        </div>
+        <div class="wf-node-tools">
+          <button type="button" data-move="-1" data-chain="${cid}" data-index="${index}" title="Move up">↑</button>
+          <button type="button" data-move="1" data-chain="${cid}" data-index="${index}" title="Move down">↓</button>
+          <button type="button" data-del-node="1" data-chain="${cid}" data-index="${index}" title="Delete" ${locked ? 'disabled' : ''}>×</button>
+        </div>
+      </div>
+      ${node.type === 'branch' ? branches + `<button type="button" class="wf-add-branch" data-add-branch="${index}">+ Add parallel branch</button>` : ''}`;
+    }).join('');
+    return `<div class="wf-chain" data-depth="${depth}">${cards}</div>`;
+  }
+
+  function renderCanvas() {
+    $('#wfCanvas').innerHTML = E.chain.length
+      ? renderChain(E.chain, 0)
+      : '<p class="empty-line">This workflow is empty. Add a node from the left.</p>';
+  }
+
+  function optionList(items, value) {
+    return items.map(i => `<option value="${esc(i.value)}" ${String(value) === String(i.value) ? 'selected' : ''}>${esc(i.label)}</option>`).join('');
+  }
+
+  function inspectorFields(node) {
+    const c = node.config || {};
+    const dns = (S.accesses || []).filter(a => a.kind === 'dns').map(a => ({ value: a.id, label: `${a.name} · ${a.provider}` }));
+    const hosts = (S.accesses || []).filter(a => a.kind === 'host').map(a => ({ value: a.id, label: `${a.name} · ${a.provider}` }));
+    const cas = (S.catalog?.certificate_authorities || []).map(a => ({ value: a.id, label: a.name }));
+    const targets = (S.catalog?.deploy_targets || []).map(t => ({ value: t.id, label: t.name }));
+    const chans = (S.channels || []).map(x => ({ value: x.id, label: `${x.name} · ${x.type}` }));
+    const input = (key, label, opts = {}) => {
+      const value = c[key] ?? opts.value ?? '';
+      const ctrl = opts.options
+        ? `<select data-cfg="${key}">${optionList(opts.options, value)}</select>`
+        : opts.textarea
+          ? `<textarea data-cfg="${key}" rows="3">${esc(value)}</textarea>`
+          : `<input data-cfg="${key}" value="${esc(value)}" autocomplete="off" placeholder="${esc(opts.placeholder || '')}">`;
+      return `<div class="form-field ${opts.span ? 'span-2' : ''}"><label>${esc(label)}</label>${ctrl}${opts.hint ? `<span class="field-hint">${esc(opts.hint)}</span>` : ''}</div>`;
+    };
+    switch (node.type) {
+      case 'start': {
+        const t = E.wf.exec_time || { type: 'day', hour: 3, minute: 0 };
+        return `<div class="form-field"><label>Schedule</label><select data-wf-time="type">
+            ${optionList([{ value: 'day', label: 'Every day' }, { value: 'week', label: 'Every week' }, { value: 'month', label: 'Every month' }], t.type)}</select></div>
+          <div class="form-field"><label>Hour (UTC)</label><input data-wf-time="hour" type="number" min="0" max="23" value="${esc(t.hour)}"></div>
+          <div class="form-field"><label>Minute</label><input data-wf-time="minute" type="number" min="0" max="59" value="${esc(t.minute)}"></div>
+          <p class="field-note span-2">The scheduler ticks every 10 seconds; a workflow runs when the schedule matches.</p>`;
+      }
+      case 'apply':
+        return input('domains', 'Domains', { span: true, hint: 'Comma separated. Wildcards allowed.', placeholder: 'www.example.com,*.example.com' })
+          + input('ca', 'Certificate authority', { options: [{ value: '', label: 'Use the default CA' }, ...cas] })
+          + input('provider_id', 'DNS credential', { options: [{ value: 0, label: 'Select a credential' }, ...dns] })
+          + input('algorithm', 'Key algorithm', { options: [{ value: '', label: 'Default' }, ...['RSA2048', 'RSA3072', 'RSA4096', 'EC256', 'EC384'].map(a => ({ value: a, label: a }))] })
+          + input('email', 'Contact email', { span: true });
+      case 'deploy':
+        return input('provider', 'Deploy target', { options: [{ value: '', label: 'Select a target' }, ...targets] })
+          + input('provider_id', 'Host credential', { options: [{ value: 0, label: 'None / not required' }, ...hosts] })
+          + input('domain', 'Domain override', { placeholder: 'www.example.com' })
+          + input('certPath', 'Certificate path', { value: '/etc/ssl/ssld/cert.pem' })
+          + input('keyPath', 'Private key path', { value: '/etc/ssl/ssld/key.pem' })
+          + input('skip', 'Idempotent deploy', { options: [{ value: 0, label: 'Always deploy' }, { value: 1, label: 'Skip when the fingerprint is unchanged' }] });
+      case 'upload':
+        return input('cert_id', 'Certificate id', { hint: 'Leave 0 to match from the vault by domain' })
+          + input('domains', 'Domains to match', { placeholder: 'www.example.com' })
+          + input('end_day', 'Renewal window', { value: 30 });
+      case 'notify':
+        return input('provider_id', 'Channel', { options: [{ value: 0, label: 'Select a channel' }, ...chans] })
+          + input('subject', 'Subject')
+          + input('body', 'Body', { textarea: true, span: true });
+      case 'private_ca':
+        return input('ca_id', 'Signing CA', { options: [{ value: 0, label: 'Select an authority' }, ...(S.cas || []).map(x => ({ value: x.id, label: `${x.name}${x.is_root ? ' (root)' : ''}` }))] })
+          + input('cn', 'Common name')
+          + input('valid_days', 'Valid days', { value: 365 })
+          + input('key_length', 'Key length', { options: [2048, 3072, 4096].map(n => ({ value: n, label: `${n} bit` })) });
+      case 'branch':
+        return `<p class="field-note span-2">Every branch runs in parallel with its own context and merges back into the main path.</p>`;
+      default:
+        return `<p class="field-note span-2">This node carries structure only.</p>`;
+    }
+  }
+
+  function renderInspector() {
+    const box = $('#wfInspector');
+    if (!E.sel || !E.sel.chain[E.sel.index]) {
+      box.innerHTML = `<p class="palette-title">Inspector</p>
+        <p class="field-note">Select a node to edit it. Drag the handle to reorder, or use the arrows.</p>`;
+      return;
+    }
+    const node = E.sel.chain[E.sel.index];
+    box.innerHTML = `
+      <p class="palette-title">${esc(nodeLabel(node.type))}</p>
+      <div class="form-grid">
+        <div class="form-field span-2"><label>Node name</label><input id="wfNodeName" value="${esc(node.name || '')}" autocomplete="off"></div>
+        ${inspectorFields(node)}
+      </div>
+      <p class="field-note">Node id <span class="mono-ref">${esc(node.id)}</span></p>`;
+    $('#wfNodeName').addEventListener('input', (e) => { node.name = e.target.value; renderCanvas(); });
+    $$('#wfInspector [data-cfg]').forEach(el => {
+      el.addEventListener('input', () => {
+        const key = el.dataset.cfg;
+        node.config[key] = el.type === 'number' || el.tagName === 'SELECT' && /^\d+$/.test(el.value)
+          ? Number(el.value) : el.value;
+        renderCanvas();
+      });
+      el.addEventListener('change', () => {
+        const key = el.dataset.cfg;
+        node.config[key] = el.tagName === 'SELECT' && /^\d+$/.test(el.value) ? Number(el.value) : el.value;
+        renderCanvas();
+      });
+    });
+    $$('#wfInspector [data-wf-time]').forEach(el => {
+      el.addEventListener('input', () => {
+        E.wf.exec_time = E.wf.exec_time || { type: 'day', hour: 3, minute: 0 };
+        E.wf.exec_time[el.dataset.wfTime] = el.tagName === 'SELECT' ? el.value : Number(el.value);
+      });
+    });
+  }
+
+  function renderEditor() {
+    $('#wfNameInput').value = E.wf?.name || '';
+    $('#wfExecType').value = E.wf?.exec_type || 'manual';
+    $('#wfStatus').textContent = E.isNew ? 'unsaved' : `workflow ${E.wf.id}`;
+    renderPalette();
+    renderCanvas();
+    renderInspector();
+  }
+
+  function defaultChain() {
+    const start = blankNode('start');
+    const apply = blankNode('apply');
+    const end = blankNode('end');
+    return [start, apply, end];
+  }
+
+  async function openEditor(wf) {
+    E.chains = {};
+    try {
+      const [accesses, channels, cas] = await Promise.all([
+        api('/api/v1/accesses'), api('/api/v1/channels'), api('/api/v1/ca'),
+      ]);
+      S.accesses = accesses.list || S.accesses;
+      S.channels = channels.list || S.channels;
+      S.cas = cas.list || S.cas;
+    } catch { /* offline: keep whatever is cached */ }
+    if (wf) {
+      const full = await api(`/api/v1/workflows/${wf.id}`);
+      E.wf = { id: full.id, name: full.name, active: full.active, exec_type: full.exec_type, exec_time: full.exec_time, cron: full.cron };
+      E.chain = normalize(full.content || serialize(defaultChain()));
+      E.isNew = false;
+    } else {
+      E.wf = { name: 'Certificate pipeline', active: true, exec_type: 'manual', exec_time: { type: 'day', hour: 3, minute: 0 }, cron: '' };
+      E.chain = defaultChain();
+      E.isNew = true;
+    }
+    E.sel = { chain: E.chain, index: Math.min(1, E.chain.length - 1) };
+    E.open = true;
+    $('#editorLayer').hidden = false;
+    document.body.classList.add('editor-open');
+    renderEditor();
+  }
+
+  function closeEditor() {
+    E.open = false;
+    $('#editorLayer').hidden = true;
+    document.body.classList.remove('editor-open');
+  }
+
+  async function saveWorkflow(quiet) {
+    const name = $('#wfNameInput').value.trim();
+    if (!name) throw new Error('Workflow name is required');
+    const body = {
+      name, active: E.wf.active !== false, exec_type: $('#wfExecType').value,
+      exec_time: E.wf.exec_time, cron: E.wf.cron || '', content: serialize(E.chain),
+    };
+    if (E.isNew) { const w = await post('/api/v1/workflows', body); E.wf.id = w.id; E.isNew = false; }
+    else await put(`/api/v1/workflows/${E.wf.id}`, body);
+    E.wf.name = name;
+    $('#wfStatus').textContent = `workflow ${E.wf.id}`;
+    if (!quiet) toast('Workflow saved');
+    await loadViewData('workflows');
+    return E.wf.id;
+  }
+
+  function insertNode(type) {
+    const node = blankNode(type);
+    const chain = E.sel ? E.sel.chain : E.chain;
+    const index = E.sel ? E.sel.index : Math.max(0, E.chain.length - 1);
+    const at = chain[index]?.type === 'end' ? index : index + 1;
+    chain.splice(at, 0, node);
+    E.sel = { chain, index: at };
+    renderEditor();
+  }
+
+  function wireEditor() {
+    const canvas = $('#wfCanvas');
+    $('#wfCloseButton').addEventListener('click', closeEditor);
+    $('#wfSaveButton').addEventListener('click', async () => {
+      try { await saveWorkflow(); } catch (e) { toast(e.message, true); }
+    });
+    $('#wfRunButton').addEventListener('click', async () => {
+      const btn = $('#wfRunButton'); btn.disabled = true;
+      try {
+        const id = await saveWorkflow(true);
+        const r = await post(`/api/v1/workflows/${id}/execute`);
+        toast(`Run ${r.status}`);
+        await loadViewData('workflows');
+      } catch (e) { toast(e.message, true); }
+      finally { btn.disabled = false; }
+    });
+    $('#wfPalette').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-add-node]');
+      if (btn) insertNode(btn.dataset.addNode);
+    });
+    canvas.addEventListener('click', (e) => {
+      const del = e.target.closest('[data-del-node]');
+      if (del) {
+        const chain = E.chains[del.dataset.chain], i = Number(del.dataset.index);
+        if (!chain || chain[i].type === 'start' || chain[i].type === 'end') return;
+        chain.splice(i, 1);
+        E.sel = chain.length ? { chain, index: Math.min(i, chain.length - 1) } : null;
+        renderEditor(); return;
+      }
+      const move = e.target.closest('[data-move]');
+      if (move) {
+        const chain = E.chains[move.dataset.chain], i = Number(move.dataset.index), j = i + Number(move.dataset.move);
+        if (!chain || j < 0 || j >= chain.length) return;
+        const a = chain[i], b = chain[j];
+        if ([a.type, b.type].some(t => t === 'start' || t === 'end')) return;
+        chain[i] = b; chain[j] = a;
+        E.sel = { chain, index: j };
+        renderEditor(); return;
+      }
+      const addBranch = e.target.closest('[data-add-branch]');
+      if (addBranch) {
+        const node = E.chain[Number(addBranch.dataset.addBranch)];
+        node.branches = node.branches || [];
+        node.branches.push([blankNode('condition'), blankNode('end')]);
+        renderEditor(); return;
+      }
+      const delBranch = e.target.closest('[data-del-branch]');
+      if (delBranch) {
+        const node = E.chain[Number(delBranch.dataset.owner)];
+        node.branches.splice(Number(delBranch.dataset.delBranch), 1);
+        renderEditor(); return;
+      }
+      const card = e.target.closest('.wf-node');
+      if (card && E.chains[card.dataset.chain]) {
+        E.sel = { chain: E.chains[card.dataset.chain], index: Number(card.dataset.index) };
+        renderEditor();
+      }
+    });
+    canvas.addEventListener('dragstart', (e) => {
+      const card = e.target.closest('.wf-node');
+      if (!card || card.draggable === false) { e.preventDefault(); return; }
+      e.dataTransfer.setData('text/plain', `${card.dataset.chain}:${card.dataset.index}`);
+      e.dataTransfer.effectAllowed = 'move';
+      card.classList.add('is-dragging');
+    });
+    canvas.addEventListener('dragend', () => $$('.wf-node', canvas).forEach(n => n.classList.remove('is-dragging', 'is-drop')));
+    canvas.addEventListener('dragover', (e) => {
+      const card = e.target.closest('.wf-node');
+      if (!card) return;
+      e.preventDefault();
+      card.classList.add('is-drop');
+    });
+    canvas.addEventListener('dragleave', (e) => { e.target.closest('.wf-node')?.classList.remove('is-drop'); });
+    canvas.addEventListener('drop', (e) => {
+      const card = e.target.closest('.wf-node');
+      if (!card) return;
+      e.preventDefault();
+      const [cid, from] = String(e.dataTransfer.getData('text/plain')).split(':');
+      if (cid !== card.dataset.chain) return;
+      const chain = E.chains[cid], i = Number(from), j = Number(card.dataset.index);
+      const moving = chain && chain[i];
+      if (!moving || i === j || moving.type === 'start' || moving.type === 'end') return;
+      chain.splice(i, 1);
+      const target = i < j ? j - 1 : j;
+      chain.splice(target, 0, moving);
+      E.sel = { chain, index: target };
+      renderEditor();
+    });
+  }
+
   // ---- navigation ---------------------------------------------------------
   function switchView(name) {
     S.view = name;
@@ -453,15 +1073,37 @@
 
   // ---- modal --------------------------------------------------------------
   let modalSubmit = null;
-  function openModal(title, html, onSubmit) {
+  let modalTest = null;
+  function openModal(title, html, onSubmit, opts = {}) {
     $('#modalTitle').textContent = title;
     $('#modalBody').innerHTML = html;
     $('#modalError').textContent = '';
     $('#modalLayer').hidden = false;
+    $('.modal').classList.toggle('is-wide', !!opts.wide);
     modalSubmit = onSubmit;
-    setTimeout(() => { const f = $('#modalBody input, #modalBody textarea, #modalBody select'); if (f) f.focus(); }, 60);
+    modalTest = opts.onTest || null;
+    const test = $('#modalTest');
+    test.hidden = !modalTest;
+    test.textContent = opts.testLabel || 'Save and test';
+    $('#modalSubmit').textContent = opts.submitLabel || 'Confirm';
+    setTimeout(() => { const f = $('#modalBody input:not([type=hidden]), #modalBody textarea, #modalBody select'); if (f) f.focus(); }, 60);
   }
-  function closeModal() { $('#modalLayer').hidden = true; modalSubmit = null; }
+  function closeModal() { $('#modalLayer').hidden = true; modalSubmit = null; modalTest = null; $('#modalSubmit').textContent = 'Confirm'; }
+  function showModalNote(message, ok) {
+    $('#modalError').textContent = message;
+    $('#modalError').classList.toggle('is-ok', !!ok);
+  }
+  async function runModalTest() {
+    if (!modalTest) return;
+    const btn = $('#modalTest'); btn.disabled = true; btn.textContent = 'Testing…';
+    showModalNote('', false);
+    try {
+      const msg = await modalTest();
+      showModalNote(msg, true);
+      await refresh(true);
+    } catch (e) { showModalNote(e.message, false); }
+    finally { btn.disabled = false; btn.textContent = 'Save and test'; }
+  }
   const field = (name, label, opts = {}) => {
     const { type = 'text', value = '', hint = '', span = false, options = null } = opts;
     const input = options
@@ -476,41 +1118,87 @@
 
   async function submitModal() {
     if (!modalSubmit) return closeModal();
-    const btn = $('#modalSubmit'); btn.disabled = true; btn.textContent = 'Working…';
+    const btn = $('#modalSubmit'); const label = btn.textContent;
+    btn.disabled = true; btn.textContent = 'Working…';
     try {
       await modalSubmit(formValues());
       closeModal(); await refresh(true); await loadViewData(S.view);
     } catch (e) {
-      $('#modalError').textContent = e.message;
-    } finally { btn.disabled = false; btn.textContent = 'Confirm'; }
+      showModalNote(e.message, false);
+    } finally { btn.disabled = false; btn.textContent = label; }
   }
 
-  function issueModal() {
-    const providers = (S.catalog?.dns_providers || []).map(p => ({ value: p.id, label: p.name }));
+  async function issueModal() {
+    let accesses = S.accesses;
+    try { const d = await api('/api/v1/accesses'); accesses = d.list || []; S.accesses = accesses; } catch { /* offline: use cached list */ }
+    const dns = accesses.filter(a => a.kind === 'dns');
+    const hosts = accesses.filter(a => a.kind === 'host');
     const cas = (S.catalog?.certificate_authorities || []).map(p => ({ value: p.id, label: p.name }));
-    const dns = S.accesses.filter ? S.accesses.filter(a => a.kind === 'dns') : [];
-    const html = form(
-      field('domains', 'Domains', { span: true, hint: 'www.lumenlabs.dev, *.lumenlabs.dev' }) +
-      field('email', 'Contact email', { span: true, hint: 'Required for ACME registration' }) +
-      field('ca', 'Certificate authority', { options: cas }) +
-      field('algorithm', 'Key algorithm', { options: ['RSA2048', 'RSA3072', 'RSA4096', 'EC256', 'EC384'] }) +
-      field('dns_access_id', 'DNS credential id', { hint: 'Credential ids are on the Credentials page' }) +
-      field('deploy_target', 'Deploy target', { options: (S.catalog?.deploy_targets || []).map(t => ({ value: t.id, label: t.name })) }) +
-      field('cert_path', 'Certificate path', { value: 'data/deployed/cert.pem' }) +
-      field('key_path', 'Private key path', { value: 'data/deployed/key.pem' }) +
-      `<div class="form-field span-2"><label>Issue and deploy in one step</label><span class="field-hint">The MCP tool issue_and_deploy performs the same operation in a single call.</span></div>`
-    );
+    const targets = (S.catalog?.deploy_targets || []).map(p => ({ value: p.id, label: p.name }));
+    const html = `<div class="form-grid">
+      <div class="form-field"><label>Name</label>
+        <input name="name" id="certName" placeholder="checkout-prod" autocomplete="off">
+        <span class="field-hint">Certificate label, also used for the deploy folder.</span></div>
+      <div class="form-field"><label>Contact email</label>
+        <input name="email" placeholder="ops@example.com" autocomplete="off">
+        <span class="field-hint">ACME registration contact.</span></div>
+      <div class="form-field span-2"><label>Domains</label>
+        <div class="chip-field" id="chipField">
+          <div class="chip-list" id="chipList"></div>
+          <input id="chipEntry" type="text" placeholder="Add a domain and press space" autocomplete="off" spellcheck="false">
+        </div>
+        <input type="hidden" name="domains">
+        <span class="field-hint">Separate with space or enter. Wildcards such as *.example.com are accepted.</span></div>
+      <div class="form-field"><label>Certificate authority</label><select name="ca">${cas.map(c => `<option value="${esc(c.value)}">${esc(c.label)}</option>`).join('')}</select></div>
+      <div class="form-field"><label>Key algorithm</label><select name="algorithm">
+        ${['RSA2048', 'RSA3072', 'RSA4096', 'EC256', 'EC384'].map(a => `<option>${a}</option>`).join('')}</select></div>
+      <div class="form-field span-2"><label>DNS credential</label>
+        <select name="dns_access_id" ${dns.length ? '' : 'disabled'}>
+          ${dns.length ? dns.map(a => `<option value="${a.id}">${esc(a.name)} · ${esc(a.provider)}</option>`).join('')
+            : '<option value="0">No DNS credential yet</option>'}
+        </select>
+        <span class="field-hint">${dns.length
+          ? 'Used to answer the DNS-01 challenge for every domain above.'
+          : 'Add one on the Credentials page first — ACME cannot validate without it.'}</span></div>
+      <div class="form-field"><label>Deploy target</label>
+        <select name="deploy_target"><option value="">Do not deploy</option>
+          ${targets.map(t => `<option value="${esc(t.value)}">${esc(t.label)}</option>`).join('')}</select></div>
+      <div class="form-field"><label>Host credential</label>
+        <select name="deploy_access_id"><option value="0">None</option>
+          ${hosts.map(a => `<option value="${a.id}">${esc(a.name)} · ${esc(a.provider)}</option>`).join('')}</select></div>
+      <div class="form-field"><label>Certificate path</label>
+        <input name="cert_path" id="certPath" value="data/deployed/cert.pem" autocomplete="off"></div>
+      <div class="form-field"><label>Private key path</label>
+        <input name="key_path" id="keyPath" value="data/deployed/key.pem" autocomplete="off"></div>
+    </div>`;
+
     openModal('Issue certificate', html, async (v) => {
-      if (!v.domains.trim() || !v.email.trim()) throw new Error('Domains and contact email are required');
+      const domains = v.domains.split(' ').map(s => s.trim()).filter(Boolean);
+      if (!domains.length) throw new Error('Add at least one domain');
+      if (!v.email.trim()) throw new Error('Contact email is required');
+      if (!Number(v.dns_access_id || 0)) throw new Error('Pick a DNS credential');
       const out = await post('/api/v1/certificates/apply', {
-        domains: v.domains.split(',').map(s => s.trim()).filter(Boolean), email: v.email,
-        ca: v.ca, algorithm: v.algorithm, dns_access_id: Number(v.dns_access_id) || 0,
+        name: v.name.trim(), domains, email: v.email.trim(), ca: v.ca, algorithm: v.algorithm,
+        dns_access_id: Number(v.dns_access_id) || 0,
       });
-      if (v.deploy_target && v.deploy_target !== '') {
+      if (v.deploy_target) {
         await post('/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'deploy_certificate',
-          arguments: { cert_id: out.cert_id, targets: [v.deploy_target], cert_path: v.cert_path, key_path: v.key_path } } });
+          arguments: { cert_id: out.cert_id, targets: [v.deploy_target], access_id: Number(v.deploy_access_id) || 0,
+            cert_path: v.cert_path, key_path: v.key_path } } });
       }
-      toast(`Certificate ${out.reused ? 'reused' : 'issued'} for ${(out.domains || []).join(', ')}`);
+      toast(`${out.name || 'Certificate'} ${out.reused ? 'reused' : 'issued'} for ${(out.domains || []).join(', ')}`);
+    }, { wide: true, submitLabel: 'Issue' });
+
+    wireChips($('#chipList'), $('#chipEntry'), $('[name="domains"]'));
+    const nameInput = $('#certName'), certPath = $('#certPath'), keyPath = $('#keyPath');
+    let certDirty = false, keyDirty = false;
+    certPath.addEventListener('input', () => { certDirty = true; });
+    keyPath.addEventListener('input', () => { keyDirty = true; });
+    const slug = (s) => s.toLowerCase().trim().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'cert';
+    nameInput.addEventListener('input', () => {
+      const dir = `data/deployed/${slug(nameInput.value)}`;
+      if (!certDirty) certPath.value = `${dir}/cert.pem`;
+      if (!keyDirty) keyPath.value = `${dir}/key.pem`;
     });
   }
 
@@ -646,6 +1334,7 @@
         $('#modalSubmit').textContent = 'Close';
       })) return;
       if (await act('wf-run', async id => { const r = await post(`/api/v1/workflows/${id}/execute`); toast(`Run ${r.status}`); await loadViewData('workflows'); })) return;
+      if (await act('wf-edit', async id => { await openEditor(S.workflows.find(w => w.id === Number(id))); })) return;
       if (await act('wf-toggle', async id => { const el = e.target.closest('[data-wf-toggle]'); await post(`/api/v1/workflows/${id}/active`, { active: el.dataset.active !== 'true' }); await loadViewData('workflows'); })) return;
       if (await act('wf-delete', async id => { await del(`/api/v1/workflows/${id}`); await loadViewData('workflows'); })) return;
       if (await act('run-log', async id => { const d = await api(`/api/v1/workflow-runs/${id}/log`); openModal('Execution log', `<pre style="font-size:12px;white-space:pre-wrap">${esc((d.run.logs || []).join('\n'))}</pre>`, () => Promise.resolve()); $('#modalSubmit').textContent = 'Close'; })) return;
@@ -655,7 +1344,12 @@
       if (await act('hook-edit', async id => { const h = S.hooks.find(x => x.id === id); hookModal(h); })) return;
       if (await act('hook-delete', async id => { await del(`/api/v1/webhooks/${id}`); await loadViewData('webhooks'); })) return;
       if (await act('del-replay', async id => { await post(`/api/v1/webhook-deliveries/${id}/redeliver`); toast('Delivery replayed'); await loadViewData('webhooks'); })) return;
-      if (await act('access-test', async id => { const d = await post(`/api/v1/accesses/${id}/test`); toast(`Credential reachable: ${d.provider}`); })) return;
+      if (await act('access-test', async id => {
+        const d = await post(`/api/v1/accesses/${id}/test`);
+        const detail = d.detail || {};
+        toast(detail.reachable === false ? `${d.provider} is not reachable` : `${d.provider} reachable${detail.auth ? ` via ${detail.auth}` : ''}`, detail.reachable === false);
+      })) return;
+      if (await act('access-edit', async id => { accessModal(S.accesses.find(a => a.id === Number(id))); })) return;
       if (await act('access-delete', async id => { await del(`/api/v1/accesses/${id}`); await loadViewData('credentials'); })) return;
       if (await act('ca-delete', async id => { await del(`/api/v1/ca/${id}`); await loadViewData('privateca'); })) return;
       if (await act('leaf-delete', async id => { await del(`/api/v1/leaves/${id}`); await loadViewData('privateca'); })) return;
@@ -716,19 +1410,9 @@
         advance_day: Number(v.advance_day) || 30, repeat_send_gap: 10,
         report_types: (v.report_types || '').split(',').map(s => s.trim()).filter(Boolean) })));
     $('#templateButton').addEventListener('click', () => { location.href = '/api/v1/monitors/template?type=csv'; toast('Template downloaded'); });
-    $('#addAccessButton').addEventListener('click', () => {
-      const dns = (S.catalog?.dns_providers || []).map(p => ({ value: p.id, label: p.name }));
-      const host = (S.catalog?.host_providers || []).map(p => ({ value: p.id, label: p.name }));
-      simpleModal('Add credential',
-        [['name', 'Name'], ['kind', 'Kind', { options: ['dns', 'host'] }],
-         ['provider', 'Provider', { options: [...dns, ...host] }],
-         ['config', 'Config JSON', { type: 'textarea', span: true, hint: '{"api_key":"...","url":"..."}' }]],
-        '/api/v1/accesses', v => ({ ...v, config: (() => { try { return JSON.parse(v.config || '{}'); } catch { throw new Error('Config must be valid JSON'); } })() }));
-    });
-    $('#newWorkflowButton').addEventListener('click', () => simpleModal('New workflow',
-      [['name', 'Name'], ['exec_type', 'Execution', { options: ['manual', 'auto'] }],
-       ['content', 'Workflow tree JSON', { type: 'textarea', span: true, hint: 'Use Build pipeline to generate a complete tree' }]],
-      '/api/v1/workflows', v => ({ ...v, active: true, content: (() => { try { return JSON.parse(v.content || '{}'); } catch { throw new Error('Content must be valid JSON'); } })() })));
+    $('#addAccessButton').addEventListener('click', () => accessModal(null));
+    $('#newWorkflowButton').addEventListener('click', () => { openEditor(null).catch(e => toast(e.message, true)); });
+    wireEditor();
     $('#buildWorkflowButton').addEventListener('click', () => simpleModal('Build certificate pipeline',
       [['name', 'Workflow name', { value: 'Certificate pipeline' }], ['domains', 'Domains', { span: true, hint: 'www.lumenlabs.dev, *.lumenlabs.dev' }],
        ['ca', 'CA', { options: (S.catalog?.certificate_authorities || []).map(p => ({ value: p.id, label: p.name })) }],
@@ -761,8 +1445,13 @@
     $('#modalClose').addEventListener('click', closeModal);
     $('#modalCancel').addEventListener('click', closeModal);
     $('#modalBackdrop').addEventListener('click', closeModal);
+    $('#modalTest').addEventListener('click', runModalTest);
     $('#modalSubmit').addEventListener('click', submitModal);
-    document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('#modalLayer').hidden) closeModal(); });
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      if (!$('#modalLayer').hidden) closeModal();
+      else if (E.open) closeEditor();
+    });
   }
 
   // ---- boot ---------------------------------------------------------------

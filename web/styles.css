@@ -82,6 +82,8 @@
 }
 
 *, *::before, *::after { box-sizing: border-box; }
+/* `hidden` must beat the component display rules (flex/grid) used below. */
+[hidden] { display: none !important; }
 html, body { height: 100%; }
 body {
   margin: 0;
@@ -96,6 +98,9 @@ body {
 button, input, select, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; }
 svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+/* The stroke above is for icons. Chart labels are <text> and would inherit it,
+   which paints an outline over every glyph and reads as smeared faux-bold. */
+svg text { stroke: none; paint-order: fill; }
 h1, h2, h3, p { margin: 0; }
 h1 { font-size: var(--fs-title); font-weight: 500; letter-spacing: -0.02em; line-height: 1.25; }
 h2 { font-size: var(--fs-section); font-weight: 500; letter-spacing: -0.01em; }
@@ -359,7 +364,8 @@ a:hover { text-decoration: underline; }
 .modal-body { padding: 20px; overflow-y: auto; display: grid; gap: 14px; }
 .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .form-field { display: flex; flex-direction: column; gap: 5px; }
-.form-field.span-2 { grid-column: span 2; }
+/* Both a field and a whole nested grid can be asked to span the row. */
+.form-field.span-2, .form-grid.span-2 { grid-column: span 2; }
 .form-field label { font-size: var(--fs-small); color: var(--muted); }
 .form-field input, .form-field select, .form-field textarea { height: 34px; padding: 0 10px; border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--surface); font-size: var(--fs-body); outline: 0; }
 .form-field textarea { height: 78px; padding: 8px 10px; resize: vertical; font-family: "IBM Plex Mono", monospace; font-size: var(--fs-small); }
@@ -374,6 +380,85 @@ a:hover { text-decoration: underline; }
 .toast.show { opacity: 1; transform: none; }
 .toast.error { border-color: var(--negative); color: var(--negative); }
 
+/* ---- chips, inline notes ------------------------------------------------ */
+.chip-field { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-height: 40px; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--surface); cursor: text; transition: border-color .3s var(--e2); }
+.chip-field:focus-within { border-color: var(--accent); }
+.chip-list { display: contents; }
+.chip { display: inline-flex; align-items: center; gap: 3px; padding: 3px 3px 3px 8px; border-radius: 5px; background: var(--raised); font-family: "IBM Plex Mono", monospace; font-size: 12px; color: var(--text); animation: chip-in .26s var(--e2) both; }
+.chip-x { width: 17px; height: 17px; display: grid; place-items: center; border: 0; border-radius: 3px; background: transparent; color: var(--muted); font-size: 13px; line-height: 1; }
+.chip-x:hover { background: var(--active); color: var(--negative); }
+/* Wide enough that the placeholder hint never truncates mid-word; when the chips
+   claim the row the entry simply wraps to the next line. */
+#chipEntry { flex: 1 1 205px; min-width: 205px; height: 24px; border: 0; outline: 0; background: transparent; font-size: var(--fs-body); }
+#chipEntry::placeholder { color: var(--control); }
+@keyframes chip-in { from { opacity: 0; transform: scale(.9); } to { opacity: 1; transform: none; } }
+.field-note { font-size: 12px; color: var(--muted); line-height: 1.55; }
+.mono-ref { font-family: "IBM Plex Mono", monospace; font-size: 11px; color: var(--muted); }
+.form-grid > .field-note, .form-field > .field-note { grid-column: 1 / -1; }
+.check-line { display: flex; align-items: center; gap: 8px; font-size: var(--fs-small); color: var(--text); }
+.check-line input { accent-color: var(--accent); }
+.sub-inline { font-family: "IBM Plex Mono", monospace; font-size: 12px; color: var(--muted); }
+.modal.is-wide { width: min(780px, 100%); }
+#modalError.is-ok { color: var(--positive); }
+
+/* ---- workflow editor ---------------------------------------------------- */
+.editor-layer { position: fixed; inset: 0; z-index: 70; display: grid; grid-template-rows: auto minmax(0, 1fr); background: var(--ground); }
+.editor-layer[hidden] { display: none; }
+body.editor-open { overflow: hidden; }
+.editor-bar { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 10px 18px; background: var(--surface); border-bottom: 1px solid var(--border); }
+.editor-identity { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.editor-kicker { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .09em; }
+.editor-name { height: 30px; padding: 0 8px; min-width: 200px; max-width: 320px; border: 1px solid transparent; border-radius: var(--radius-control); background: transparent; font-size: var(--fs-section); font-weight: 500; }
+.editor-name:hover { border-color: var(--border); }
+.editor-name:focus { outline: 0; border-color: var(--accent); background: var(--surface); }
+.editor-status { font-family: "IBM Plex Mono", monospace; font-size: 12px; color: var(--muted); }
+.editor-actions { display: flex; align-items: center; gap: 8px; }
+.editor-field { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-small); color: var(--muted); }
+.editor-field select { height: var(--control-height); padding: 0 8px; border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--surface); }
+.editor-body { display: grid; grid-template-columns: 208px minmax(0, 1fr) 336px; min-height: 0; }
+.editor-palette, .editor-inspector { background: var(--surface); overflow-y: auto; padding: 16px; }
+.editor-palette { border-right: 1px solid var(--border); }
+.editor-inspector { border-left: 1px solid var(--border); }
+.editor-inspector .form-grid { grid-template-columns: 1fr; }
+/* `span 2` would otherwise create an implicit second column here. */
+.editor-inspector .form-field.span-2, .editor-inspector .form-grid.span-2 { grid-column: span 1; }
+.editor-inspector input, .editor-inspector select, .editor-inspector textarea { width: 100%; }
+.palette-title { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin-bottom: 10px; }
+.palette-item { display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px; margin-bottom: 6px; border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--surface); text-align: left; font-size: var(--fs-small); color: var(--text); transition: background .3s var(--e2), transform .25s var(--e); }
+.palette-item:hover { background: var(--raised); transform: translateX(2px); }
+.palette-note { margin-top: 12px; font-size: 12px; color: var(--muted); line-height: 1.55; }
+.editor-canvas-wrap { overflow: auto; padding: 26px 20px 40px; background: var(--ground); }
+.editor-canvas { max-width: 600px; margin: 0 auto; }
+.wf-chain { display: flex; flex-direction: column; }
+.wf-node { position: relative; display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-card); cursor: pointer; transition: border-color .25s var(--e2), box-shadow .3s var(--e2); }
+.wf-node + .wf-node { margin-top: 26px; }
+.wf-node + .wf-node::before { content: ""; position: absolute; left: 50%; top: -27px; width: 1px; height: 26px; background: var(--border); }
+.wf-node:hover { border-color: var(--control); }
+.wf-node.is-selected { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent); }
+.wf-node.is-locked { cursor: default; background: var(--raised); }
+.wf-node.is-dragging { opacity: .4; }
+.wf-node.is-drop { border-color: var(--accent); border-style: dashed; }
+.wf-handle { color: var(--control); font-size: 11px; letter-spacing: -2px; padding-top: 3px; cursor: grab; user-select: none; }
+.wf-node-body { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
+.wf-node-body strong { font-weight: 500; font-size: var(--fs-body); }
+.wf-node-meta { font-size: 12px; color: var(--muted); word-break: break-word; }
+.wf-type { display: inline-flex; align-self: flex-start; padding: 1px 6px; border-radius: 3px; background: var(--raised); color: var(--muted); font-family: "IBM Plex Mono", monospace; font-size: 10px; letter-spacing: .04em; text-transform: uppercase; }
+/* In the palette the badge shares a narrow row with the label. Keep the badge on
+   one line ("PRIVATE CA" must not break) and let the label wrap instead. */
+.palette-item .wf-type { flex: none; white-space: nowrap; }
+.wf-type-apply { background: color-mix(in srgb, var(--chart-1) 15%, var(--surface)); color: var(--accent); }
+.wf-type-deploy { background: color-mix(in srgb, var(--chart-2) 15%, var(--surface)); color: var(--chart-2); }
+.wf-type-notify { background: color-mix(in srgb, var(--chart-3) 16%, var(--surface)); color: var(--chart-3); }
+.wf-type-private_ca { background: color-mix(in srgb, var(--positive) 15%, var(--surface)); color: var(--positive); }
+.wf-node-tools { display: flex; gap: 2px; flex: none; }
+.wf-node-tools button { width: 22px; height: 22px; display: grid; place-items: center; border: 1px solid transparent; border-radius: 4px; background: transparent; color: var(--muted); font-size: 12px; }
+.wf-node-tools button:hover { background: var(--raised); color: var(--text); }
+.wf-node-tools button[disabled] { opacity: .3; cursor: not-allowed; }
+.wf-branch { margin: 10px 0 4px 20px; padding-left: 14px; border-left: 1px dashed var(--border); }
+.wf-branch-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+.wf-add-branch { margin: 10px 0 0 20px; padding: 5px 10px; border: 1px dashed var(--border); border-radius: var(--radius-control); background: transparent; color: var(--muted); font-size: 12px; }
+.wf-add-branch:hover { color: var(--text); border-color: var(--control); }
+
 /* ---- phone -------------------------------------------------------------- */
 @media (max-width: 1100px) {
   .topbar { gap: 10px; padding: 0 16px; }
@@ -385,6 +470,8 @@ a:hover { text-decoration: underline; }
   .overview-grid, .overview-grid-lower, .split-panels { grid-template-columns: 1fr; }
   .kpi-strip { grid-template-columns: repeat(3, 1fr); gap: 14px 0; }
   .kpi:nth-child(3) { border-right: 0; }
+  /* An odd tail card would leave a hole; let it fill the rest of its row. */
+  .kpi:last-child:nth-child(3n+2) { grid-column: span 2; }
   .hook-stats, .capability-strip { grid-template-columns: repeat(2, 1fr); }
 }
 @media (max-width: 720px) {
@@ -403,8 +490,10 @@ a:hover { text-decoration: underline; }
   .kpi-strip { grid-template-columns: repeat(2, 1fr); }
   .kpi { border-right: 0; padding: 0 12px; }
   .kpi:nth-child(odd) { border-right: 1px solid var(--border); }
+  /* Same idea in two columns: a lone last card owns the full width. */
+  .kpi:last-child:nth-child(odd) { grid-column: span 2; border-right: 0; }
   .settings-grid, .form-grid { grid-template-columns: 1fr; }
-  .form-field.span-2 { grid-column: span 1; }
+  .form-field.span-2, .form-grid.span-2 { grid-column: 1 / -1; }
   .data-table th:nth-child(3), .data-table td:nth-child(3) { display: none; }
   .data-table { font-size: var(--fs-small); }
   .toolbar { flex-wrap: wrap; }
@@ -412,6 +501,20 @@ a:hover { text-decoration: underline; }
   .toolbar-count { width: 100%; }
   .check-grid { grid-template-columns: 1fr; }
   .modal { max-height: 92vh; }
+}
+
+@media (max-width: 1100px) {
+  .editor-body { grid-template-columns: 176px minmax(0, 1fr) 288px; }
+}
+@media (max-width: 900px) {
+  .editor-body { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr) auto; }
+  .editor-palette { display: flex; gap: 6px; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--border); padding: 10px 12px; }
+  .palette-item { width: auto; flex: none; margin: 0; }
+  .palette-title, .palette-note { display: none; }
+  .editor-inspector { border-left: 0; border-top: 1px solid var(--border); max-height: 40vh; }
+  .editor-bar { flex-wrap: wrap; gap: 8px; padding: 10px 12px; }
+  .editor-name { min-width: 130px; max-width: 200px; }
+  .editor-status { display: none; }
 }
 
 @media (prefers-reduced-motion: reduce) {

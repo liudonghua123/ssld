@@ -38,6 +38,148 @@ fn shell(cmd: &str) -> Result<String> {
     Ok(text)
 }
 
+fn has_binary(bin: &str) -> bool {
+    // `where` on Windows, `command -v` on POSIX. The binary name is passed as a
+    // positional argument so it is never interpolated into a shell string.
+    let mut cmd = if cfg!(windows) {
+        let mut c = std::process::Command::new("cmd");
+        c.arg("/C").arg("where");
+        c
+    } else {
+        let mut c = std::process::Command::new("sh");
+        c.arg("-c").arg("command -v \"$1\"").arg("sh");
+        c
+    };
+    cmd.arg(bin).output().map(|o| o.status.success()).unwrap_or(false)
+}
+
+/// Runs a program with an argument vector instead of a shell string. Windows
+/// mangles quoted paths that travel through `cmd /C`, so ssh and scp are
+/// invoked directly with their arguments.
+fn exec(program: &str, args: &[String]) -> Result<String> {
+    let out = std::process::Command::new(program).args(args).output()
+        .map_err(|e| AppError::bad_gateway(format!("cannot run {program}: {e}")))?;
+    let mut text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    text.truncate(text.char_indices().nth(600).map(|(i, _)| i).unwrap_or(text.len()));
+    if !out.status.success() {
+        return Err(AppError::bad_gateway(format!("{program} failed: {}", text.trim())));
+    }
+    Ok(text)
+}
+
+/// Parent directory of a POSIX path, computed locally so remote commands never
+/// need `dirname` or command substitution.
+fn posix_dir(path: &str) -> String {
+    match path.rfind('/') {
+        Some(0) => "/".to_string(),
+        Some(i) => path[..i].to_string(),
+        None => ".".to_string(),
+    }
+}
+
+/// SSH authentication for a host credential. A credential may carry a password,
+/// a private key, both, or neither (agent / default keys). Password auth shells
+/// out through `sshpass`, key auth through a 0600 temp key file with
+/// `IdentitiesOnly`, so neither path silently falls back to the agent.
+pub struct SshAuth {
+    key_file: Option<std::path::PathBuf>,
+    password: Option<String>,
+    keep_dir: Option<std::path::PathBuf>,
+}
+
+impl Drop for SshAuth {
+    fn drop(&mut self) {
+        if let Some(dir) = self.keep_dir.take() { let _ = std::fs::remove_dir_all(dir); }
+    }
+}
+
+impl SshAuth {
+    pub fn from_access(access: &Option<Access>) -> Result<Self> {
+        let key = c(access, "key", "");
+        let password = c(access, "password", "");
+        let password = if password.trim().is_empty() { None } else { Some(password) };
+        if key.trim().is_empty() {
+            if password.is_some() && !has_binary("sshpass") {
+                return Err(AppError::bad_request(
+                    "password authentication needs the sshpass binary on PATH; install sshpass or store a private key instead"));
+            }
+            return Ok(Self { key_file: None, password, keep_dir: None });
+        }
+        let dir = std::env::temp_dir().join(format!("ssld-ssh-{}", crate::crypto::random_token(6)));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("id_key");
+        std::fs::write(&path, if key.ends_with('\n') { key.clone() } else { format!("{key}\n") })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        if password.is_some() && !has_binary("sshpass") {
+            return Err(AppError::bad_request("the credential stores both a key and a password; sshpass is required for the password fallback"));
+        }
+        Ok(Self { key_file: Some(path), password, keep_dir: Some(dir) })
+    }
+
+    /// Which method this credential will actually use.
+    pub fn method(&self) -> &'static str {
+        if self.password.is_some() { "password" } else if self.key_file.is_some() { "key" } else { "agent" }
+    }
+
+    fn common(&self, port: &str) -> Vec<String> {
+        let mut args: Vec<String> = vec!["-p".into(), port.into(),
+            "-o".into(), "StrictHostKeyChecking=accept-new".into(),
+            "-o".into(), "ConnectTimeout=10".into()];
+        if let Some(path) = &self.key_file {
+            args.push("-i".into());
+            args.push(path.display().to_string());
+            args.push("-o".into());
+            args.push("IdentitiesOnly=yes".into());
+        }
+        if self.password.is_none() { args.push("-o".into()); args.push("BatchMode=yes".into()); }
+        args
+    }
+
+    /// Runs a command on the remote host. `remote` is an argument vector, so no
+    /// quoting layer sits between the caller and ssh.
+    pub fn ssh(&self, port: &str, user: &str, host: &str, remote: &[&str]) -> Result<String> {
+        let mut args = self.common(port);
+        args.push(format!("{user}@{host}"));
+        args.extend(remote.iter().map(|s| s.to_string()));
+        match &self.password {
+            Some(pw) => {
+                let mut full = vec!["-p".to_string(), pw.clone(), "ssh".to_string()];
+                full.extend(args);
+                exec("sshpass", &full)
+            }
+            None => exec("ssh", &args),
+        }
+    }
+
+    /// Copies a local file to `user@host:remote`.
+    pub fn scp(&self, port: &str, local: &std::path::Path, user: &str, host: &str, remote: &str) -> Result<String> {
+        let mut args: Vec<String> = vec!["-P".into(), port.into(),
+            "-o".into(), "StrictHostKeyChecking=accept-new".into(),
+            "-o".into(), "ConnectTimeout=10".into()];
+        if let Some(path) = &self.key_file {
+            args.push("-i".into());
+            args.push(path.display().to_string());
+            args.push("-o".into());
+            args.push("IdentitiesOnly=yes".into());
+        }
+        if self.password.is_none() { args.push("-o".into()); args.push("BatchMode=yes".into()); }
+        args.push(local.display().to_string());
+        args.push(format!("{user}@{host}:{remote}"));
+        match &self.password {
+            Some(pw) => {
+                let mut full = vec!["-p".to_string(), pw.clone(), "scp".to_string()];
+                full.extend(args);
+                exec("sshpass", &full)
+            }
+            None => exec("scp", &args),
+        }
+    }
+}
+
 /// Returns `(skipped, detail)`. A skipped deploy is not an error.
 pub async fn deploy(core: &Shared, req: DeployRequest) -> Result<(bool, Value)> {
     let hash = req.cert.sha256.clone();
@@ -115,17 +257,20 @@ async fn execute(core: &Shared, req: &DeployRequest) -> Result<Value> {
             let port = c(&req.access, "port", "22");
             let cert_path = p(params, "certPath", "/etc/ssl/ssld/cert.pem");
             let key_path = p(params, "keyPath", "/etc/ssl/ssld/key.pem");
+            let auth = SshAuth::from_access(&req.access)?;
             let dir = std::env::temp_dir().join(format!("ssld-{}", crate::crypto::random_token(6)));
             std::fs::create_dir_all(&dir)?;
             std::fs::write(dir.join("cert.pem"), crate::crypto::chain_pem(&req.cert))?;
             std::fs::write(dir.join("key.pem"), &req.cert.key)?;
-            let mkdir = format!("ssh -p {port} {user}@{host} mkdir -p $(dirname {cert_path}) $(dirname {key_path})");
-            let scp_cert = format!("scp -P {port} {} {user}@{host}:{cert_path}", dir.join("cert.pem").display());
-            let scp_key = format!("scp -P {port} {} {user}@{host}:{key_path}", dir.join("key.pem").display());
-            let mut log = Vec::new();
-            for cmd in [mkdir, scp_cert, scp_key] { log.push(shell(&cmd)?); }
+            let cert_dir = posix_dir(&cert_path);
+            let key_dir = posix_dir(&key_path);
+            let mut log = vec![auth.ssh(&port, &user, &host,
+                &["mkdir", "-p", cert_dir.as_str(), key_dir.as_str()])?];
+            log.push(auth.scp(&port, &dir.join("cert.pem"), &user, &host, &cert_path)?);
+            log.push(auth.scp(&port, &dir.join("key.pem"), &user, &host, &key_path)?);
             let _ = std::fs::remove_dir_all(&dir);
-            json!({ "host": host, "paths": [cert_path, key_path], "log": log })
+            json!({ "host": host, "user": user, "auth": auth.method(),
+                "paths": [cert_path, key_path], "log": log })
         }
         "webhook" => {
             let url = p(params, "url", &c(&req.access, "url", ""));
@@ -237,8 +382,10 @@ pub async fn test_access(core: &Shared, access: &Access) -> Result<Value> {
         let host = c(&Some(access.clone()), "host", "");
         let user = c(&Some(access.clone()), "user", "root");
         let port = c(&Some(access.clone()), "port", "22");
-        let out = shell(&format!("ssh -o BatchMode=yes -o ConnectTimeout=8 -p {port} {user}@{host} echo ssld-ok"))?;
-        return Ok(json!({ "reachable": true, "host": host, "output": out }));
+        let auth = SshAuth::from_access(&Some(access.clone()))?;
+        let out = auth.ssh(&port, &user, &host, &["echo", "ssld-ok"])?;
+        return Ok(json!({ "reachable": true, "host": host, "user": user,
+            "auth": auth.method(), "output": out.trim() }));
     }
     if url.is_empty() {
         let (endpoint, _, _) = deploy_api_spec(&access.provider);

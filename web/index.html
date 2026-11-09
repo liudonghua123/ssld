@@ -151,7 +151,7 @@
     <section class="view" id="view-credentials" aria-label="Credentials">
       <div class="title-row"><div><h1>Credentials</h1><p class="finding">DNS and host provider keys, EAB bindings and ACME accounts.</p></div><div class="title-actions"><button class="btn btn-primary" id="addAccessButton">Add credential</button></div></div>
       <div class="capability-strip" id="capabilityStrip"></div>
-      <article class="panel"><table class="data-table" id="accessTable"><thead><tr><th>Name</th><th>Provider</th><th>Kind</th><th>Updated</th><th></th></tr></thead><tbody></tbody></table></article>
+      <article class="panel"><table class="data-table" id="accessTable"><thead><tr><th>Name</th><th>Provider</th><th>Kind</th><th>Configured</th><th></th></tr></thead><tbody></tbody></table></article>
     </section>
 
     <section class="view" id="view-privateca" aria-label="Private CA">
@@ -178,12 +178,37 @@
   </main>
 </div>
 
+<div class="editor-layer" id="editorLayer" hidden>
+  <header class="editor-bar">
+    <div class="editor-identity">
+      <span class="editor-kicker">Workflow</span>
+      <input id="wfNameInput" class="editor-name" aria-label="Workflow name" autocomplete="off">
+      <span class="editor-status" id="wfStatus"></span>
+    </div>
+    <div class="editor-actions">
+      <label class="editor-field">Runs
+        <select id="wfExecType"><option value="manual">Manually</option><option value="auto">On schedule</option></select>
+      </label>
+      <button class="btn btn-secondary" id="wfRunButton">Run now</button>
+      <button class="btn btn-secondary" id="wfCloseButton">Close</button>
+      <button class="btn btn-primary" id="wfSaveButton">Save workflow</button>
+    </div>
+  </header>
+  <div class="editor-body">
+    <aside class="editor-palette" id="wfPalette" aria-label="Node palette"></aside>
+    <div class="editor-canvas-wrap">
+      <div class="editor-canvas" id="wfCanvas" aria-label="Workflow canvas"></div>
+    </div>
+    <aside class="editor-inspector" id="wfInspector" aria-label="Node inspector"></aside>
+  </div>
+</div>
+
 <div class="modal-layer" id="modalLayer" hidden>
   <div class="modal-backdrop" id="modalBackdrop"></div>
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
     <header class="modal-head"><h2 id="modalTitle">Dialog</h2><button class="icon-button" id="modalClose" aria-label="Close dialog"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg></button></header>
     <div class="modal-body" id="modalBody"></div>
-    <footer class="modal-foot"><span class="modal-error" id="modalError" role="alert"></span><button class="btn btn-secondary" id="modalCancel">Cancel</button><button class="btn btn-primary" id="modalSubmit">Confirm</button></footer>
+    <footer class="modal-foot"><span class="modal-error" id="modalError" role="alert"></span><button class="btn btn-secondary" id="modalTest" hidden>Save and test</button><button class="btn btn-secondary" id="modalCancel">Cancel</button><button class="btn btn-primary" id="modalSubmit">Confirm</button></footer>
   </div>
 </div>
 

@@ -19,7 +19,7 @@ pub fn list(core: &Shared, search: &str, status: &str, limit: usize) -> Vec<Valu
         if status == "1" && state != "expiring" { return None; }
         if status == "2" && state != "valid" { return None; }
         Some(json!({
-            "id": c.id, "source": c.source, "sha256": c.sha256,
+            "id": c.id, "name": c.name, "source": c.source, "sha256": c.sha256,
             "domains": c.domains, "issuer": c.issuer,
             "start_time": c.start_time, "end_time": c.end_time,
             "days_left": days, "status": state,
@@ -45,15 +45,18 @@ pub fn find_matching(core: &Shared, domains: &[String], end_day: i64) -> Option<
         .max_by_key(|c| c.id)
 }
 
-pub fn save(core: &Shared, source: &str, cert_pem: &str, key_pem: &str, issuer_pem: &str,
+pub fn save(core: &Shared, name: &str, source: &str, cert_pem: &str, key_pem: &str, issuer_pem: &str,
             history_id: &str, workflow_id: i64) -> Result<Cert> {
     crypto::validate_pair(cert_pem, key_pem)?;
     let p = crypto::parse_certificate(cert_pem)?;
     let existing = core.store.snapshot().certs.into_iter().find(|c| c.sha256 == p.sha256);
     if let Some(c) = existing { return Ok(c); }
     let ts = now();
+    let label = if name.trim().is_empty() {
+        p.domains.first().cloned().unwrap_or_else(|| format!("cert-{}", p.sha256.chars().take(8).collect::<String>()))
+    } else { name.trim().to_string() };
     let cert = Cert {
-        id: 0, source: source.into(), sha256: p.sha256.clone(), history_id: history_id.into(),
+        id: 0, name: label, source: source.into(), sha256: p.sha256.clone(), history_id: history_id.into(),
         key: key_pem.into(), cert: cert_pem.into(), issuer_cert: issuer_pem.into(),
         domains: p.domains, created_at: ts.clone(), updated_at: ts, issuer: p.issuer,
         start_time: p.not_before, end_time: p.not_after, end_day: p.days_left,
@@ -68,7 +71,7 @@ pub fn save(core: &Shared, source: &str, cert_pem: &str, key_pem: &str, issuer_p
 }
 
 pub async fn import(core: &Shared, input: CertInput) -> Result<Cert> {
-    let cert = save(core, "upload", &input.cert, &input.key, &input.issuer_cert, "", 0)?;
+    let cert = save(core, &input.name, "upload", &input.cert, &input.key, &input.issuer_cert, "", 0)?;
     let _ = core.emit("cert.imported", "cert", json!({ "id": cert.id, "domains": cert.domains, "issuer": cert.issuer })).await;
     Ok(cert)
 }
@@ -101,6 +104,7 @@ pub async fn inspect(core: &Shared, id: i64) -> Result<Value> {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ApplyRequest {
+    pub name: String,
     pub domains: Vec<String>,
     pub ca: String,
     pub cadirurl: String,
@@ -185,7 +189,7 @@ pub async fn apply_certificate(core: &Shared, req: ApplyRequest) -> Result<Apply
     let outcome: std::result::Result<IssueResult, AppError> = acme::issue(core, issue_req).await;
     match outcome {
         Ok(issued) => {
-            let cert = save(core, "workflow", &issued.cert_pem, &issued.key_pem, &issued.issuer_pem, &req.history_id, req.workflow_id)?;
+            let cert = save(core, &req.name, "workflow", &issued.cert_pem, &issued.key_pem, &issued.issuer_pem, &req.history_id, req.workflow_id)?;
             let event = if had_existing { "cert.renewal.succeeded" } else { "cert.issued" };
             let _ = core.emit(event, "acme", json!({
                 "id": cert.id, "domains": cert.domains, "issuer": cert.issuer,

@@ -203,6 +203,7 @@ async fn call_tool(core: &Shared, name: &str, a: Value) -> Result<Value, AppErro
             let domains = av(&a, "domains");
             if domains.is_empty() { return Err(AppError::bad_request("domains is required")); }
             let req = crate::certs::ApplyRequest {
+                name: sv(&a, "name", ""),
                 domains: domains.clone(), ca: sv(&a, "ca", ""), cadirurl: sv(&a, "cadirurl", ""),
                 email: sv(&a, "email", ""), algorithm: sv(&a, "algorithm", ""),
                 dns_access_id: iv(&a, "dns_access_id", 0), eab_id: iv(&a, "eab_id", 0),

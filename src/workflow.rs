@@ -250,6 +250,7 @@ async fn run_node(core: &Shared, node: &WorkflowNode, ctx: &mut RunCtx) -> Resul
         }
         "apply" => {
             let req = crate::certs::ApplyRequest {
+                name: cfg_str(&node, "name", ""),
                 domains: cfg_domains(&node), ca: cfg_str(&node, "ca", ""),
                 cadirurl: cfg_str(&node, "cadirurl", ""), email: cfg_str(&node, "email", ""),
                 algorithm: cfg_str(&node, "algorithm", ""),
@@ -277,7 +278,7 @@ async fn run_node(core: &Shared, node: &WorkflowNode, ctx: &mut RunCtx) -> Resul
             let cert = if cfg_i64(&node, "cert_id", 0) > 0 {
                 crate::certs::get(core, cfg_i64(&node, "cert_id", 0))?
             } else if cfg(&node, "key").as_str().map(|s| !s.is_empty()).unwrap_or(false) {
-                crate::certs::save(core, "upload", &cfg_str(&node, "cert", ""), &cfg_str(&node, "key", ""), "", &ctx.history.id, ctx.history.workflow_id)?
+                crate::certs::save(core, &cfg_str(&node, "name", ""), "upload", &cfg_str(&node, "cert", ""), &cfg_str(&node, "key", ""), "", &ctx.history.id, ctx.history.workflow_id)?
             } else {
                 let domains = cfg_domains(&node);
                 crate::certs::find_matching(core, &domains, cfg_i64(&node, "end_day", 30))

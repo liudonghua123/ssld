@@ -25,13 +25,17 @@ The overview dashboard — certificate fleet KPIs, expiry runway, fleet health s
 <details>
 <summary>More screens (click to expand)</summary>
 
-**Certificates** — the vault: every certificate parsed (SANs, issuer, chain, fingerprints), ordered by how soon it expires, with export / inspect / delete actions:
+**Issue certificate** — give the certificate a name, build the domain list as removable chips (space or enter commits an entry), pick the DNS credential from a list, and the deploy path follows the name automatically:
+
+![Issue certificate](docs/screenshots/issue-certificate.jpg)
+
+**Certificates** — the vault: every certificate named, parsed (SANs, issuer, chain, fingerprints) and ordered by how soon it expires, with export / inspect / delete actions:
 
 ![Certificates](docs/screenshots/certificates.jpg)
 
-**Workflows** — reusable issue-deploy-notify pipelines with nested node trees, run history and per-node logs:
+**Workflows** — a visual editor: drag nodes to reorder, add or delete steps, edit each node in the inspector, and branches nest inline. Every save writes the same nested tree the engine executes:
 
-![Workflows](docs/screenshots/workflows.jpg)
+![Workflows](docs/screenshots/workflow-editor.jpg)
 
 **Monitors** — HTTPS / SMTPS probes with expiry thresholds, error records and alert suppression:
 
@@ -45,9 +49,13 @@ The overview dashboard — certificate fleet KPIs, expiry runway, fleet health s
 
 ![Event stream](docs/screenshots/events.jpg)
 
-**Credentials** — DNS and host provider vaults (25 DNS providers, 32 deploy targets), connectivity tests and secret masking:
+**Credentials** — the form is generated from each provider's own field list, so nothing has to be typed as JSON. Kind and provider are linked, SSH hosts accept a private key or a username and password, and **Save and test** stores the credential and runs the connectivity probe in one click:
 
-![Credentials](docs/screenshots/credentials.jpg)
+![Credentials](docs/screenshots/credential-form.jpg)
+
+The same form for an SSH host, switched to password authentication — the private key block disappears, and both secrets can still be stored side by side:
+
+![SSH credential](docs/screenshots/credential-ssh.jpg)
 
 **Private CA** — Root → Intermediate → Leaf hierarchy with RSA / ECDSA / SM2, hierarchy constraints and guarded deletion:
 
@@ -93,17 +101,17 @@ The overview dashboard — certificate fleet KPIs, expiry runway, fleet health s
 | --- | --- |
 | ACME v2 (RFC 8555) | Hand-written client: directory discovery, nonce management, JWS (ES256) request signing, account registration with optional External Account Binding (EAB), `newOrder`, authorization polling, `finalize`, certificate-chain download, and RFC 9773 ARI (Automated Renewal Information) renewal hints with `replaces` |
 | DNS-01 (RFC 8555 §8.4) | Native adapters for Cloudflare and acme-dns plus a generic webhook DNS provider; 20+ cloud vendors through a unified signed-HTTP layer (HMAC-SHA1 query signing, Alibaba TC3/HMAC-SHA256, AWS SigV4, Bearer, Basic, static API key); UDP TXT propagation verification (RFC 1035) against operator-configured authoritative nameservers, with CNAME delegation support |
-| Certificate vault | Import from PEM/DER/PFX/JKS, X.509 parsing (SAN, chain, fingerprints, algorithms), issuance preview, re-use of still-valid certificates, expiry scanning, ZIP/PEM/DER export, external PFX/JKS conversion via `openssl`/`keytool`, bulk renewal |
-| Deployment | 32 target kinds: localhost, SSH/SFTP, generic webhook, deploy plugins (stdin/stdout protocol), BT Panel, 1Panel, SafeLine, LeCDN, Tencent Cloud, Alibaba Cloud, Qiniu, Baidu Cloud, Huawei Cloud, Volcengine, Doge Cloud, RainYun and more; pre/post commands and idempotent skip when the target already holds the matching certificate |
-| Credentials | DNS and host credential vaults, EAB key pairs, ACME account management, secret masking in list endpoints, connectivity tests, remote site listing, key rotation |
+| Certificate vault | Import from PEM/DER/PFX/JKS, X.509 parsing (SAN, chain, fingerprints, algorithms), operator-assigned names, issuance preview, re-use of still-valid certificates, expiry scanning, ZIP/PEM/DER export, external PFX/JKS conversion via `openssl`/`keytool`, bulk renewal |
+| Deployment | 32 target kinds: localhost, SSH/SFTP (private key or username+password), generic webhook, deploy plugins (stdin/stdout protocol), BT Panel, 1Panel, SafeLine, LeCDN, Tencent Cloud, Alibaba Cloud, Qiniu, Baidu Cloud, Huawei Cloud, Volcengine, Doge Cloud, RainYun and more; pre/post commands and idempotent skip when the target already holds the matching certificate |
+| Credentials | DNS and host credential vaults, EAB key pairs, ACME account management, secret masking in list endpoints, connectivity tests, remote site listing, key rotation; the console builds each form from the provider's declared field list and tests the saved credential in place |
 | Notifications | SMTP mail, generic webhook, DingTalk, Feishu (Lark), WeCom (WeChat Work); placeholder templating, DingTalk/Feishu signature authentication, multi-account alerting, test send |
-| Workflows | Nested node trees (`child_node` chaining, `condition_nodes` parallel branches), sequential/parallel/condition/result branches, node input/output wiring, per-node run logs, manual and cron-like scheduled runs, one-call pipeline builder |
+| Workflows | Nested node trees (`child_node` chaining, `condition_nodes` parallel branches), sequential/parallel/condition/result branches, node input/output wiring, per-node run logs, manual and cron-like scheduled runs, one-call pipeline builder; the console edits the same tree visually — reorder by drag, insert and delete nodes, edit fields in the inspector, nest parallel branches inline |
 | Monitoring | HTTPS and SMTPS probes, remote certificate-chain parsing, expiry thresholds, error records, alert suppression windows, CSV/JSON bulk import with template |
 | Private CA | Three-tier hierarchy (Root → Intermediate → Leaf); RSA, ECDSA and SM2 (SM2 dual signing/encryption certificates via external `openssl`, GM/T 0024 layout); hierarchy constraints (root cannot sign leaves directly, leaf validity bounded by intermediate, guarded deletion) |
 | Plugins | Module plugins (protocol 1: `plugin.json`/`metadata.json` manifest scanning, enable/disable, action dispatch) and deploy plugins (stdin/stdout protocol) |
 | System | Overview with recommended actions, security audit, operation audit log, backup/restore, OpenAPI 3.1 index, legacy gateway, login lockout, captcha, secure-entry path, HMAC API signing |
 | Webhooks | Per-subscription event filters with `*` wildcards, HMAC-SHA256 signatures, custom headers and body templates, retries with exponential backoff, delivery ledger, test send, redelivery, statistics |
-| Web console | Single-page dynamic console; one `requestAnimationFrame` clock drives KPI count-ups, expiry-runway scan, pipeline pulses, health-ring sweeps and live SSE events; light/dark theme following the system, bilingual UI (en/zh), responsive down to mobile, honors `prefers-reduced-motion` |
+| Web console | Single-page dynamic console; one `requestAnimationFrame` clock drives KPI count-ups, expiry-runway scan, pipeline pulses, health-ring sweeps and live SSE events; generated provider forms with in-place credential tests, chip-style domain entry, a visual workflow editor, light/dark theme following the system, bilingual UI (en/zh), responsive down to mobile, honours `prefers-reduced-motion` |
 
 ---
 
@@ -143,6 +151,8 @@ curl -s http://127.0.0.1:7979/mcp -H 'Content-Type: application/json' \
 ```
 
 The only startup flags are `--config`, `--port`, `--bind`, `--data-dir`, `--version` and `--help`. There are no service-control subcommands.
+
+> Working on the console? `web/index.html`, `web/styles.css` and `web/app.js` are embedded into the binary with `include_str!`, so editing them has no effect until you rebuild and restart. The binary is the only artifact to ship.
 
 ---
 

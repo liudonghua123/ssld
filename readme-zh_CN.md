@@ -25,13 +25,17 @@ ssld 将 TLS 证书的完整生命周期 —— ACME 注册、DNS-01 验证、�
 <details>
 <summary>更多页面（点击展开）</summary>
 
-**证书仓库** —— 全部证书解析入库（SAN、签发者、证书链、指纹），按到期时间排序，支持导出 / 检视 / 删除：
+**签发证书** —— 先给证书起个名称，域名以标签形式录入（空格或回车提交，点右上角 × 删除），DNS 凭据从下拉列表选择，部署路径按名称自动生成：
+
+![签发证书](docs/screenshots/issue-certificate.jpg)
+
+**证书仓库** —— 每张证书都带名称，解析入库（SAN、签发者、证书链、指纹），按到期时间排序，支持导出 / 检视 / 删除：
 
 ![证书仓库](docs/screenshots/certificates.jpg)
 
-**工作流** —— 可复用的「签发-部署-通知」流水线，嵌套节点树、运行历史与逐节点日志：
+**工作流** —— 可视化编辑：拖动节点排序、增删节点、在右侧检查器中修改字段，并行分支就地嵌套；保存写回的就是引擎执行的那棵节点树：
 
-![工作流](docs/screenshots/workflows.jpg)
+![工作流](docs/screenshots/workflow-editor.jpg)
 
 **监控** —— HTTPS / SMTPS 探测、过期阈值、异常记录与告警抑制：
 
@@ -45,9 +49,13 @@ ssld 将 TLS 证书的完整生命周期 —— ACME 注册、DNS-01 验证、�
 
 ![事件流](docs/screenshots/events.jpg)
 
-**凭据** —— DNS 与主机凭据库（25 家 DNS 服务商、32 类部署目标）、连通性测试与密钥脱敏：
+**凭据** —— 表单按各服务商声明的字段自动生成，不用手写 JSON；kind 与 provider 联动，SSH 主机同时支持私钥与用户名密码；「保存并测试」一键落库并跑连通性探测：
 
-![凭据](docs/screenshots/credentials.jpg)
+![凭据](docs/screenshots/credential-form.jpg)
+
+同一个表单切到 SSH 主机、认证方式选为密码时，私钥区块会收起，两种凭据仍可并存：
+
+![SSH 凭据](docs/screenshots/credential-ssh.jpg)
 
 **私有 CA** —— Root → Intermediate → Leaf 三级层级，支持 RSA / ECDSA / SM2，带层级约束与删除保护：
 
@@ -93,17 +101,17 @@ ssld 将 TLS 证书的完整生命周期 —— ACME 注册、DNS-01 验证、�
 | --- | --- |
 | ACME v2（RFC 8555） | 手写客户端：目录发现、nonce 管理、JWS（ES256）请求签名、带可选 External Account Binding（EAB）的账户注册、`newOrder`、authorization 轮询、`finalize`、证书链下载，以及 RFC 9773 ARI（Automated Renewal Information）续期提示与 `replaces` |
 | DNS-01（RFC 8555 §8.4） | Cloudflare 与 acme-dns 原生适配器及通用 Webhook DNS；20 余家云厂商走统一签名 HTTP 层（HMAC-SHA1 查询签名、阿里云 TC3/HMAC-SHA256、AWS SigV4、Bearer、Basic、静态 API Key）；对运维配置的权威 nameserver 做 UDP TXT 传播校验（RFC 1035），支持 CNAME 委派 |
-| 证书仓库 | PEM/DER/PFX/JKS 导入，X.509 解析（SAN、证书链、指纹、算法），签发预览，仍有效证书复用，过期扫描，ZIP/PEM/DER 导出，经 `openssl`/`keytool` 的 PFX/JKS 外部转换，批量续期 |
-| 部署 | 32 类目标：localhost、SSH/SFTP、通用 Webhook、部署插件（stdin/stdout 协议）、宝塔面板、1Panel、SafeLine、LeCDN、腾讯云、阿里云、七牛、百度云、华为云、火山引擎、多吉云、RainYun 等；支持前置/后置命令与目标已持有同证书时的幂等跳过 |
-| 凭据 | DNS 与主机凭据库、EAB 密钥对、ACME 账户管理、列表接口密钥脱敏、连通性测试、远端站点列表、密钥轮换 |
+| 证书仓库 | PEM/DER/PFX/JKS 导入，X.509 解析（SAN、证书链、指纹、算法），证书名称标签，签发预览，仍有效证书复用，过期扫描，ZIP/PEM/DER 导出，经 `openssl`/`keytool` 的 PFX/JKS 外部转换，批量续期 |
+| 部署 | 32 类目标：localhost、SSH/SFTP（私钥或用户名密码）、通用 Webhook、部署插件（stdin/stdout 协议）、宝塔面板、1Panel、SafeLine、LeCDN、腾讯云、阿里云、七牛、百度云、华为云、火山引擎、多吉云、RainYun 等；支持前置/后置命令与目标已持有同证书时的幂等跳过 |
+| 凭据 | DNS 与主机凭据库、EAB 密钥对、ACME 账户管理、列表接口密钥脱敏、连通性测试、远端站点列表、密钥轮换；控制台按服务商声明的字段自动生成表单，并支持保存后原地测试 |
 | 通知 | SMTP 邮件、通用 Webhook、钉钉、飞书（Lark）、企业微信（WeCom）；占位符模板、钉钉/飞书签名鉴权、多账号告警、测试发送 |
-| 工作流 | 嵌套节点树（`child_node` 串接、`condition_nodes` 并行分支）、顺序/并行/条件/结果分支、节点输入输出接线、逐节点运行日志、手动与类 cron 计划执行、一次调用生成证书流水线 |
+| 工作流 | 嵌套节点树（`child_node` 串接、`condition_nodes` 并行分支）、顺序/并行/条件/结果分支、节点输入输出接线、逐节点运行日志、手动与类 cron 计划执行、一次调用生成证书流水线；控制台可可视化编辑同一棵树 —— 拖动排序、增删节点、检查器改字段、并行分支就地嵌套 |
 | 监控 | HTTPS 与 SMTPS 探测、远端证书链解析、过期阈值、异常记录、告警抑制窗口、CSV/JSON 批量导入与模板 |
 | 私有 CA | 三级层级（Root → Intermediate → Leaf）；RSA、ECDSA 与 SM2（SM2 签名/加密双证书经外部 `openssl`，GM/T 0024 布局）；层级约束（root 禁止直签 leaf、leaf 有效期不得超过 intermediate、删除保护） |
 | 插件 | 模块插件（协议 1：`plugin.json`/`metadata.json` 清单扫描、启停、动作分发）与部署插件（stdin/stdout 协议） |
 | 系统 | 概览与推荐动作、安全审计、操作审计日志、备份恢复、OpenAPI 3.1 索引、旧版网关、登录锁定、验证码、安全入口路径、HMAC API 签名 |
 | Webhook | 按订阅的事件过滤与 `*` 通配符、HMAC-SHA256 签名、自定义 header 与 body 模板、指数退避重试、投递台账、测试发送、重放、统计 |
-| Web 控制台 | 单页动态控制台；单一 `requestAnimationFrame` 时钟驱动 KPI 计数、到期跑道扫描、流水线脉冲、健康环扫过与 SSE 实时事件；浅/深色主题跟随系统、界面中英双语、响应式适配移动端、尊重 `prefers-reduced-motion` |
+| Web 控制台 | 单页动态控制台；单一 `requestAnimationFrame` 时钟驱动 KPI 计数、到期跑道扫描、流水线脉冲、健康环扫过与 SSE 实时事件；服务商表单自动生成与就地连通性测试、域名标签输入、工作流可视化编辑；浅/深色主题跟随系统、界面中英双语、响应式适配移动端、尊重 `prefers-reduced-motion` |
 
 ---
 
@@ -143,6 +151,8 @@ curl -s http://127.0.0.1:7979/mcp -H 'Content-Type: application/json' \
 ```
 
 启动参数只有 `--config` / `--port` / `--bind` / `--data-dir` / `--version` / `--help`，没有任何服务控制子命令。
+
+> 改前端时注意：`web/index.html`、`web/styles.css`、`web/app.js` 通过 `include_str!` 编译进二进制，改完必须重新构建并重启才生效。分发时只需要这一个二进制文件。
 
 ---
 

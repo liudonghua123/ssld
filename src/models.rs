@@ -59,6 +59,9 @@ pub struct AccessInput {
 #[serde(default)]
 pub struct Cert {
     pub id: i64,
+    /// Operator supplied label. Drives the default deployment path and makes
+    /// the vault readable when several certificates share a domain.
+    pub name: String,
     pub source: String,       // workflow | upload | private_ca | acme
     pub sha256: String,
     pub history_id: String,
@@ -81,6 +84,7 @@ pub struct Cert {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CertInput {
+    pub name: String,
     pub cert: String,
     pub key: String,
     pub issuer_cert: String,
