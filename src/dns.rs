@@ -70,6 +70,10 @@ const MULTI_LABEL_SUFFIXES: &[&str] = &[
     "me.uk", "co.jp", "ne.jp", "or.jp", "co.kr", "or.kr", "com.au", "net.au", "org.au", "co.nz",
     "co.in", "co.za", "com.br", "com.mx", "com.ar", "com.co", "com.tr", "com.ru", "com.ua",
     "co.il", "com.sa", "com.eg", "co.id", "co.th", "co.ke", "com.ng",
+    // CentralNic-style second-level registries. `us.ci` matters here because it
+    // is what makes `iman.us.ci` a registrable zone rather than a label pair.
+    "us.ci", "uk.com", "us.com", "eu.com", "cn.com", "de.com", "br.com", "jpn.com",
+    "gb.net", "uk.net", "us.net", "hu.net", "se.net", "in.net", "za.net",
 ];
 
 fn root_domain(fqdn: &str) -> String {
@@ -728,9 +732,12 @@ mod tests {
         assert_eq!(root_domain("shop.example.com."), "example.com");
         assert_eq!(root_domain("api.example.co.uk"), "example.co.uk");
         assert_eq!(root_domain("example.com.cn"), "example.com.cn");
-        // Not in the table, so the last two labels are the best guess; callers
-        // that can list zones (Cloudflare) use suffix matching instead.
-        assert_eq!(root_domain("app.iman.us.ci"), "us.ci");
+        // `.us.ci` is a CentralNic second-level registry, so `iman.us.ci` is the
+        // registrable zone and `app` is the subdomain.
+        assert_eq!(root_domain("app.iman.us.ci"), "iman.us.ci");
+        // Outside the table the last two labels remain the best guess; callers
+        // that can list zones (Cloudflare) match suffixes against real data.
+        assert_eq!(root_domain("a.b.example.unknowntld"), "example.unknowntld");
     }
 
     #[test]
